@@ -327,7 +327,7 @@ static alarm_id_t reset_alarm_id = -1;  // command mode: 再走時のキャン�
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "cmdmode-2026-12-05"
+#define FW_REV "cmdmode-2026-12-05-2"
 #define TAPE_SIZE   0x100000u   // 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -923,8 +923,15 @@ static void cmd_status(void) {
     printf(" (%c)\n", current_image->key ? current_image->key : '-');
     printf("PENDING SLOT: %d\n", pending_slot);
     for (uint32_t i = 0; i < TAPE_SLOTS; i++) {
-        printf("SLOT %lu: %lu bytes\n", (unsigned long)i,
+        printf("SLOT %lu: %lu bytes", (unsigned long)i,
                (unsigned long)tape_wp[i]);
+        if (tape_wp[i] > 0) {
+            uint16_t s = 0;
+            for (uint32_t j = 0; j < tape_wp[i]; j++)
+                s = bsd_sum_update(s, TAPE_PSRAM[i * TAPE_SIZE + j]);
+            printf(", sum %04X", (unsigned)s);
+        }
+        printf("\n");
     }
     printf("MC68K_CLK: %lu Hz, SYS: %lu Hz\n",
            (unsigned long)MC68K_CLK,

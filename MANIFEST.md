@@ -1,5 +1,14 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-05-2 — S 表示にスロット sum を追加
+
+Kyo の提案（2026-12-05）。`cmd_status`（S コマンド）で、埋まっている
+スロットを `SLOT n: <wp> bytes, sum XXXX` と表示する（BSD sum は
+既存の bsd_sum_update でその場で計算、空スロットは従来どおり）。
+これで L ロードや起動時の仕込みが S だけで照合できる。
+FW_REV は `cmdmode-2026-12-05-2`。変更は EMUC68000-PGA2350B.c の
+FW_REV と cmd_status のみ。
+
 ## 更新 2026-12-05 fix1 — RVM FOR 奇数アドレス修正
 
 実機でのみ V（RVM）が落ちていた件の修正。原因: RVM_FORF／FORI が
@@ -54,7 +63,7 @@ rvm イメージが 28,134／2655 → **28,180／31895** に変わり、rev は
 
 ```
 EMUC68000-PGA2350B Rev1.0
-FW: cmdmode-2026-12-05
+FW: cmdmode-2026-12-05-2
 ...
 IMAGES:
 [M] MS-BASIC 68K: <M のバイト数> bytes
