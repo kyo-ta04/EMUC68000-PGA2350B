@@ -336,7 +336,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "shell-2026-12-05-2"
+#define FW_REV "shell-2026-12-05-3"
 #define TAPE_SIZE   0x100000u   // 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -447,13 +447,14 @@ static void __time_critical_func(tape_name_command(uint8_t v)) {
 
 static inline uint8_t tape_status(void) {
     uint8_t r = 0;
-    if (tape_rp[tape_slot] < tape_length()) {
+    if (tape_rp[tape_slot] < tape_wp[tape_slot]) {
         r |= 0x01u;  // bit0: データあり
     }
-    if (!tape_is_flash() && tape_wp[tape_slot] < TAPE_SIZE) {
-        r |= 0x02u;  // bit1: 書き込み可
-    }
-    if (tape_is_flash()) {
+    if (tape_slot < TAPE_PSRAM_SLOTS) {
+        if (tape_wp[tape_slot] < TAPE_SIZE) {
+            r |= 0x02u;  // bit1: 書き込み可
+        }
+    } else {
         r |= 0x04u;  // bit2: FLASH スロット
     }
     if (tape_error) {
@@ -463,10 +464,13 @@ static inline uint8_t tape_status(void) {
 }
 
 static inline uint8_t tape_read_data(void) {
-    if (tape_rp[tape_slot] >= tape_length()) {
+    if (tape_rp[tape_slot] >= tape_wp[tape_slot]) {
         return 0;  // D1: EOF は $00 を返し、RP は進めない
     }
-    uint8_t r = tape_data_ptr(tape_slot)[tape_rp[tape_slot]];
+    uint8_t r = tape_slot < TAPE_PSRAM_SLOTS
+        ? TAPE_PSRAM[tape_slot * TAPE_SIZE + tape_rp[tape_slot]]
+        : TAPE_FLASH[(tape_slot - TAPE_PSRAM_SLOTS) * TAPE_SIZE
+                     + tape_rp[tape_slot]];
     tape_rp[tape_slot]++;
     return r;
 }
@@ -537,7 +541,12 @@ void __time_critical_func(bus_emu(void)) {
                 // uint16_t ad = (uint16_t)adrs; // 64KBメモリー領域は下位16bitでミラー
                 uint32_t ad = (adrs & MEMADRS_MASK); // 256KBメモリー領域は下位18bitでミラー
                 uint32_t data = low & DATA_MASK;
-                if (adrs >= TAPE_BASE && adrs <= TAPE_BASE + 10u) {  // TAPE アクセス
+                // 高速経路: bit23=0 はメモリー (I/O は $80E000 と
+                // $80E100 のみ)。通常アクセスの判定を 1 回に減らす
+                // (5 MHz 余裕確保の試行、2026-12-05)。
+                if ((adrs & 0x800000u) == 0u) {
+                    goto bus_memory;
+                } else if (adrs >= TAPE_BASE && adrs <= TAPE_BASE + 10u) {  // TAPE アクセス
                     uint32_t reg = adrs - TAPE_BASE;  // 0,2,4,6,8,10 (ワード単位)
                     if (rw) {           //  READ TAPE
                         if (uds == 0) {
@@ -619,7 +628,7 @@ void __time_critical_func(bus_emu(void)) {
                         }
                     }
                 } else if (adrs != ACIA_BASE) {  // I/O は全アドレスで判定
-                // if (ad != ACIA_BASE) {  // I/O 16bit アドレスで判定
+                bus_memory:
                     if (rw) {           //  READ メモリー
                         if (uds == 0) {
                             data = (data & 0x00FFu) | ((uint32_t)memory[ad] << 8);
