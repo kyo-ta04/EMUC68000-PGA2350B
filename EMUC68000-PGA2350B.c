@@ -27,9 +27,10 @@
 #include "tusb.h" // TinyUSB
 #include "ehbasic.h"  // EhBASIC program image
 #include "msbasic68k-c.h"  // MS-BASIC 68K program image, -c banner (triple boot, 'M')
-#include "msbasic68k-rd-c.h"  // MS-BASIC 68K R2.6a (redesign) image, -c banner (triple boot, 'R')
+#include "msbasic68k-rd-c.h"  // MS-BASIC 68K R2.6b (redesign) image, -c banner (triple boot, 'R')
 #include "msbasic68k_rvm.h"  // MS-BASIC 68K R3 (rvm runtime) image (quad boot, 'V')
 #include "asciiart_unit.h"  // compiled ASCIIART unit (MBC1), stocked into tape slot 7 on 'V'
+#include "flash_slots.h"  // FLASH slot 8-15 metadata (generated)
 
 
 #define PIN_LDS   40u
@@ -68,12 +69,9 @@
 #define MC68K_CLK   1000000u  // Kyo bench setting: 1 MHz (Rev1.1 tree matches)
 #define CLK_BOOT_HZ 100000u
 
-// トリプルブート: ブートメニューの待ち時間。
-// メニューで制限時間内に 'M' (MS-BASIC 68K, phase1) か 'R'
-// (MS-BASIC 68K R2, 再設計) が押されなければ従来通り EhBASIC を起動する。
-// MS-BASIC 68K のイメージはどちらも自前のリセットベクタを持つ $0 配置
+// イメージ選択はシェルの E/M/R/V コマンド (R2.6b、純プロンプト制)。
+// MS-BASIC 68K のイメージはいずれも自前のリセットベクタを持つ $0 配置
 // なので、選択時は 0 番地へ置くだけでよい。
-#define BOOT_MENU_WAIT_MS 3000u
 
 // 0 番地に載せるイメージ。1=test1, 2=test2, 3=test3, 4=test4
 #ifndef TEST_SELECT
@@ -311,40 +309,156 @@ static volatile bool __attribute__((section(".scratch_x"))) uart_tx_ready; // �
 static volatile bool __attribute__((section(".scratch_x"))) uart_rx_ready; // 受信完了フラグ (true=Ready, false=Empty)
 static volatile bool __attribute__((section(".scratch_x"))) exit_flag = false;
 static volatile bool reset_off_requested = false;
-static alarm_id_t reset_alarm_id = -1;  // command mode: 再走時のキャンセル用
+static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
-// --- 仮想紙テープ装置 (Step 1: PSRAM スロット 0-7 のみ) ---
+// --- 仮想紙テープ装置 (PSRAM 0-7 + FLASH 8-15、R2.6b で均一化) ---
 // レジスタ仕様と D1-D6 の決定は tape-step1-memo-2026-11-05.md が正本。
 // ACIA と同じくワードアドレス単位で見える:
 //   $80E100 DATA(R/W,UDS) / STATUS(R,LDS)
 //   $80E102 SLOT(W,UDS)   / CMD(W,LDS)
 //   $80E104 LEN0(R,UDS)   / LEN1(R,LDS)
-//   $80E106 LEN2(R,UDS)
+//   $80E106 LEN2(R,UDS)   / NAMEDAT(R/W,LDS)
+//   $80E108 NAMECMD(W,UDS)/ NAMESTAT(R,UDS) / SUMLO(R,LDS)
+//   $80E10A SUMHI(R,UDS)  / SYSCTL(W,LDS)
+// スロット 8-15 は FLASH 後半 8MB (XIP +8MB から 1MB x 8) の
+// リードオンリー。長さと名前は焼き込みメタデータ (flash_slots.h)。
+// 名前表はファーム所有 (シェルと名前チャンネルの両方が触るが、
+// シェル動作中は 68K 停止、68K 実行中はシェル不在で競合しない)。
 // 状態は静的変数のゼロ初期化がそのまま電源投入時の仕様
-// (選択スロット=0、全スロット RP=WP=0、エラー=0)。触るのは Core1 のみ。
+// (選択スロット=0、全スロット RP=WP=0、エラー=0、名前なし)。
 #define TAPE_BASE   0x80E100u
-#define TAPE_SLOTS  8u
+#define TAPE_SLOTS  16u
+#define TAPE_PSRAM_SLOTS 8u
+#define TAPE_FLASH  ((const uint8_t *)0x10800000u)  // XIP +8MB
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "cmdmode-2026-12-05-2"
+#define FW_REV "shell-2026-12-05"
 #define TAPE_SIZE   0x100000u   // 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
 static uint32_t tape_rp[TAPE_SLOTS];
-static uint32_t tape_wp[TAPE_SLOTS];
+static uint32_t tape_wp[TAPE_SLOTS];  // FLASH 帯では未使用
 static uint32_t tape_slot;
 static bool     tape_error;
 
+// 名前表と名前チャンネル (R2.6b)。名前は ASCII 最大16字、
+// 登録/照会時に大文字化する (正規化はファームの仕事)。
+#define NAME_MAX 16u
+static char tape_name[TAPE_SLOTS][NAME_MAX + 1];
+static char name_buf[NAME_MAX + 1];
+static uint32_t name_len;       // name_buf のバイト数
+static uint32_t name_rp;        // NAMEDAT 読みカーソル
+static uint8_t name_stat;       // 直前コマンドの結果
+static uint16_t name_sum;       // CMD 5 の BSD sum
+
+static inline bool tape_is_flash(void) {
+    return tape_slot >= TAPE_PSRAM_SLOTS;
+}
+
+static inline uint32_t tape_length(void) {
+    if (tape_is_flash()) {
+        return flash_slot_len[tape_slot - TAPE_PSRAM_SLOTS];
+    }
+    return tape_wp[tape_slot];
+}
+
+// スロット内容へのポインタ (PSRAM は書き込み可、FLASH は XIP)。
+static inline const volatile uint8_t *tape_data_ptr(uint32_t slot) {
+    if (slot >= TAPE_PSRAM_SLOTS) {
+        return TAPE_FLASH + (slot - TAPE_PSRAM_SLOTS) * TAPE_SIZE;
+    }
+    return TAPE_PSRAM + slot * TAPE_SIZE;
+}
+
+static inline uint32_t slot_length(uint32_t slot) {
+    if (slot >= TAPE_PSRAM_SLOTS) {
+        return flash_slot_len[slot - TAPE_PSRAM_SLOTS];
+    }
+    return tape_wp[slot];
+}
+
+static uint16_t bsd_sum_update(uint16_t s, uint8_t b);  // 前方宣言
+
+static uint16_t slot_bsd_sum(uint32_t slot) {
+    const volatile uint8_t *p = tape_data_ptr(slot);
+    uint32_t n = slot_length(slot);
+    uint16_t s = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        s = bsd_sum_update(s, p[i]);
+    }
+    return s;
+}
+
+static void name_normalize(void) {
+    for (uint32_t i = 0; i < name_len; i++) {
+        if (name_buf[i] >= 'a' && name_buf[i] <= 'z') {
+            name_buf[i] = (char)(name_buf[i] - 'a' + 'A');
+        }
+    }
+    name_buf[name_len] = '\0';
+}
+
+// 名前チャンネルのコマンド (NAMECMD 書き込み)。
+// 0 バッファ消去 / 1 選択スロットへ登録 / 2 照会 /
+// 3 選択スロットの名前消去 / 4 選択スロットの名前をバッファへ /
+// 5 選択スロットの BSD sum を SUMLO/SUMHI へ。
+// 結果は NAMESTAT 読み: 照会はスロット番号か $FF、
+// CMD 4 は名前長、その他は 0 (成功) か $FF。
+static void tape_name_command(uint8_t v) {
+    switch (v) {
+    case 0:
+        name_len = 0;
+        name_rp = 0;
+        name_buf[0] = '\0';
+        name_stat = 0;
+        break;
+    case 1:
+        name_normalize();
+        memcpy(tape_name[tape_slot], name_buf, name_len + 1);
+        name_stat = 0;
+        break;
+    case 2:
+        name_normalize();
+        name_stat = 0xFF;
+        for (uint32_t i = 0; i < TAPE_SLOTS; i++) {
+            if (name_len && strcmp(tape_name[i], name_buf) == 0) {
+                name_stat = (uint8_t)i;
+                break;
+            }
+        }
+        break;
+    case 3:
+        tape_name[tape_slot][0] = '\0';
+        name_stat = 0;
+        break;
+    case 4:
+        strcpy(name_buf, tape_name[tape_slot]);
+        name_len = (uint32_t)strlen(name_buf);
+        name_rp = 0;
+        name_stat = (uint8_t)name_len;
+        break;
+    case 5:
+        name_sum = slot_bsd_sum(tape_slot);
+        name_stat = 0;
+        break;
+    default:
+        name_stat = 0xFF;
+        break;
+    }
+}
+
 static inline uint8_t tape_status(void) {
     uint8_t r = 0;
-    if (tape_rp[tape_slot] < tape_wp[tape_slot]) {
+    if (tape_rp[tape_slot] < tape_length()) {
         r |= 0x01u;  // bit0: データあり
     }
-    if (tape_wp[tape_slot] < TAPE_SIZE) {
+    if (!tape_is_flash() && tape_wp[tape_slot] < TAPE_SIZE) {
         r |= 0x02u;  // bit1: 書き込み可
     }
-    // bit2: FLASH スロット。Step 1 では常時 0
+    if (tape_is_flash()) {
+        r |= 0x04u;  // bit2: FLASH スロット
+    }
     if (tape_error) {
         r |= 0x08u;  // bit3: エラー
     }
@@ -352,17 +466,17 @@ static inline uint8_t tape_status(void) {
 }
 
 static inline uint8_t tape_read_data(void) {
-    if (tape_rp[tape_slot] >= tape_wp[tape_slot]) {
+    if (tape_rp[tape_slot] >= tape_length()) {
         return 0;  // D1: EOF は $00 を返し、RP は進めない
     }
-    uint8_t r = TAPE_PSRAM[tape_slot * TAPE_SIZE + tape_rp[tape_slot]];
+    uint8_t r = tape_data_ptr(tape_slot)[tape_rp[tape_slot]];
     tape_rp[tape_slot]++;
     return r;
 }
 
 static inline void tape_write_data(uint8_t v) {
-    if (tape_wp[tape_slot] >= TAPE_SIZE) {
-        tape_error = true;  // D2: 満杯への書き込みは無視してエラー
+    if (tape_is_flash() || tape_wp[tape_slot] >= TAPE_SIZE) {
+        tape_error = true;  // D2: 満杯/FLASH への書き込みは無視してエラー
         return;
     }
     TAPE_PSRAM[tape_slot * TAPE_SIZE + tape_wp[tape_slot]] = v;
@@ -383,14 +497,18 @@ static inline void tape_command(uint8_t v) {
     if (v == 1u) {
         tape_rp[tape_slot] = 0;  // 巻き戻し
     } else if (v == 2u) {
-        tape_wp[tape_slot] = 0;  // 新規テープ
-        tape_rp[tape_slot] = 0;
+        if (tape_is_flash()) {
+            tape_error = true;  // FLASH は消せない
+        } else {
+            tape_wp[tape_slot] = 0;  // 新規テープ
+            tape_rp[tape_slot] = 0;
+        }
     }
     // D5: 未定義 CMD は無視
 }
 
 static inline uint8_t tape_len_byte(uint32_t part) {  // part = 0,1,2
-    return (uint8_t)(tape_wp[tape_slot] >> (8u * part));
+    return (uint8_t)(tape_length() >> (8u * part));
 }
 
 
@@ -420,8 +538,8 @@ void __time_critical_func(bus_emu(void)) {
                 // uint16_t ad = (uint16_t)adrs; // 64KBメモリー領域は下位16bitでミラー
                 uint32_t ad = (adrs & MEMADRS_MASK); // 256KBメモリー領域は下位18bitでミラー
                 uint32_t data = low & DATA_MASK;
-                if (adrs >= TAPE_BASE && adrs <= TAPE_BASE + 6u) {  // TAPE アクセス
-                    uint32_t reg = adrs - TAPE_BASE;  // 0,2,4,6 (ワードアドレス単位)
+                if (adrs >= TAPE_BASE && adrs <= TAPE_BASE + 10u) {  // TAPE アクセス
+                    uint32_t reg = adrs - TAPE_BASE;  // 0,2,4,6,8,10 (ワード単位)
                     if (rw) {           //  READ TAPE
                         if (uds == 0) {
                             uint8_t r = 0;  // SLOT/CMD は書き込み専用、読みは 0
@@ -431,6 +549,10 @@ void __time_critical_func(bus_emu(void)) {
                                 r = tape_len_byte(0);
                             } else if (reg == 6u) {
                                 r = tape_len_byte(2);
+                            } else if (reg == 8u) {
+                                r = name_stat;  // NAMESTAT
+                            } else if (reg == 10u) {
+                                r = (uint8_t)(name_sum >> 8);  // SUMHI
                             }
                             data = (data & 0x00FFu) | ((uint32_t)r << 8);
                         }
@@ -440,6 +562,12 @@ void __time_critical_func(bus_emu(void)) {
                                 r = tape_status();
                             } else if (reg == 4u) {
                                 r = tape_len_byte(1);
+                            } else if (reg == 6u) {
+                                // NAMEDAT: バッファの次バイト
+                                r = name_rp < name_len
+                                    ? (uint8_t)name_buf[name_rp++] : 0;
+                            } else if (reg == 8u) {
+                                r = (uint8_t)(name_sum & 0xFFu);  // SUMLO
                             }
                             data = (data & 0xFF00u) | r;
                         }
@@ -452,6 +580,8 @@ void __time_critical_func(bus_emu(void)) {
                                 tape_write_data(v);
                             } else if (reg == 2u) {
                                 tape_select(v);
+                            } else if (reg == 8u) {
+                                tape_name_command(v);  // NAMECMD
                             }
                             // STATUS/LEN は読み取り専用。書き込みは無視
                         }
@@ -459,6 +589,17 @@ void __time_critical_func(bus_emu(void)) {
                             uint8_t v = (uint8_t)(data & 0xFFu);
                             if (reg == 2u) {
                                 tape_command(v);
+                            } else if (reg == 6u) {
+                                // NAMEDAT: 名前バッファへ追加
+                                if (name_len < NAME_MAX) {
+                                    name_buf[name_len++] = (char)v;
+                                    name_buf[name_len] = '\0';
+                                }
+                            } else if (reg == 10u) {
+                                // SYSCTL: $01 = シェルへ退出 (SYSTEM)
+                                if (v == 1u) {
+                                    exit_flag = true;
+                                }
                             }
                         }
                     }
@@ -557,6 +698,9 @@ static void reset_off(void);
 void uart_task(void) {
     printf("task UART start - Core0\n\n");
     while (true) {
+        if (exit_flag) {
+            break;  // SYSTEM 命令 (SYSCTL) による退出
+        }
         if (reset_off_requested) {
             reset_off_requested = false;
             reset_off();
@@ -613,47 +757,17 @@ static void dump_trace(void) {
 }
 
 
-// ブートメニュー。USB CDC から BOOT_MENU_WAIT_MS の間だけキーを待つ。
-// 'M'/'m' = MS-BASIC 68K (phase1)、'R'/'r' = MS-BASIC 68K R2 (再設計)、
-// 'V'/'v' = MS-BASIC 68K R3 (rvm ランタイム、slot 7 のユニットを起動)、
-// 'E'/'e'・その他のキー・タイムアウトは既定の EhBASIC。
-// 最初に押されたキーで即決し、選択文字 (大文字 'M' / 'R' / 'V' / 'E') を返す。
-static char boot_menu_select(void) {
-    printf("Boot menu: [M] MS-BASIC 68K  /  [R] MS-BASIC 68K R2.6a  /  [V] MS-BASIC 68K RVM  /  [E] EhBASIC (default)\n");
-    printf("Press M, R or V within %us for MS-BASIC: ", BOOT_MENU_WAIT_MS / 1000u);
-    stdio_flush();
-    absolute_time_t deadline = make_timeout_time_ms(BOOT_MENU_WAIT_MS);
-    while (!time_reached(deadline)) {
-        int ch = getchar_timeout_us(0);
-        if (ch >= 0) {
-            printf("%c\n", ch);
-            if (ch == 'M' || ch == 'm') {
-                return 'M';
-            }
-            if (ch == 'R' || ch == 'r') {
-                return 'R';
-            }
-            if (ch == 'V' || ch == 'v') {
-                return 'V';
-            }
-            return 'E';
-        }
-        sleep_ms(10);
-    }
-    printf("(timeout)\n");
-    return 'E';
-}
-
-// ================= command mode (2026-12-04) =================
-// uart_task 脱出 (Ctrl-\) の後、従来のパークの代わりにここへ来る。
-// 設計: firmware-command-mode-design-2026-12-03.md。
-// Kyo 決定 (2026-12-04): (1) スロット指定は数字キー単独、
-// (2) ブートメニューは残す、(3) テープは再走で消さない
-// (消去は L の上書き等の明示操作のみ)。
+// ================= shell (R2.6b, 2026-12-05) =================
+// 起動直後と uart_task 脱出 (Ctrl-\ / SYSTEM) の後にここへ来る。
+// 純プロンプト制: ブートメニューと自動起動は廃止 (Kyo 決定
+// 2026-12-05)。プロンプトは選択スロット表示 "<slot>> "、
+// コマンド行入力 (DIR / LOAD / NAME / KILL / E M R V / G / S /
+// Q / HELP / "n:" 切替)。旧単キーは 1 文字コマンドとして存続。
+// 設計: redesign-r26b-dosbasic-skin-design-2026-12-05.md。
 //
 // Core1 (bus_emu) は uart_task 脱出時に exit_flag で止まって
 // いるので、このループの間 tape statics と PSRAM へ Core0 から
-// 触ってよい (ブート時の 'V' 仕込みと同じ前提)。
+// 触ってよい (シェル動作中は 68K 停止、競合なし)。
 
 // === portable block: bsd_sum + uudecode (host test で検証する) ===
 // BSD sum: 16 ビットを右へ 1 回転してバイトを加える (家の規律。
@@ -761,7 +875,7 @@ typedef struct {
 
 static image_t img_m, img_r, img_v, img_e, img_pc;
 static const image_t *current_image;
-static int pending_slot = -1;  // 直前の数字キー。L の宛先 (一回限り)
+static int cur_slot = 0;  // 選択スロット (プロンプト表示)
 
 static void images_init(void) {
     size_t len = 0;
@@ -769,10 +883,16 @@ static void images_init(void) {
     const uint8_t *e = selected_test(&len, &name);
     img_e = (image_t){ e, len, name, 'E', 0, NULL };
     img_m = (image_t){ MSBASIC68K_C, (size_t)msbasic68k_c_size, "MS-BASIC 68K", 'M', 0, NULL };
-    img_r = (image_t){ msbasic68k_rd_c, (size_t)msbasic68k_rd_c_size, "MS-BASIC 68K R2.6a", 'R', (long)msbasic68k_rd_c_sum, msbasic68k_rd_c_rev };
+    img_r = (image_t){ msbasic68k_rd_c, (size_t)msbasic68k_rd_c_size, "MS-BASIC 68K R2.6b", 'R', (long)msbasic68k_rd_c_sum, msbasic68k_rd_c_rev };
     img_v = (image_t){ msbasic68k_rvm, (size_t)msbasic68k_rvm_size, "MS-BASIC 68K RVM", 'V', (long)msbasic68k_rvm_sum, msbasic68k_rvm_rev };
     img_pc = (image_t){ NULL, 0, "PC IMAGE", 0, 0, NULL };
     current_image = &img_e;
+    for (uint32_t i = 0; i < TAPE_PSRAM_SLOTS; i++) {
+        if (flash_slot_name[i]) {
+            strncpy(tape_name[TAPE_PSRAM_SLOTS + i],
+                    flash_slot_name[i], NAME_MAX);
+        }
+    }
 }
 
 static int cmd_getchar(void) {
@@ -793,11 +913,24 @@ static void cmd_read_line(char *buf, size_t cap) {
             stdio_flush();
             break;
         }
+        if (ch == 0x03) {  // Ctrl-C: 行を捨てる
+            printf("^C\n");
+            n = 0;
+            break;
+        }
+        if (ch == 0x1C) {  // Ctrl-\\: シェルでは無意味、無視
+            continue;
+        }
         if (ch == 0x08 || ch == 0x7F) {
             if (n > 0) {
                 n--;
+                printf("\b \b");
+                stdio_flush();
             }
             continue;
+        }
+        if (ch < 0x20 || ch > 0x7E) {
+            continue;  // 制御文字は受け付けない
         }
         if (n + 1 < cap) {
             buf[n++] = (char)ch;
@@ -822,19 +955,83 @@ static void load_sink(uint8_t b, void *vctx) {
     c->n++;
 }
 
-// L コマンド。宛先は pending_slot (無ければ $0 へイメージとして)。
-// 先に "<バイト数10進> <BSD sum 16進>" のヘッダ行を受け、続く
-// uuencode を復号しながら置き、バイト数と sum で照合する。
-static void cmd_load(void) {
-    int slot = pending_slot;
-    pending_slot = -1;
-    char line[64];
+// --- filespec (R2.6b): "n" / "n:name" / "name" ---
+// 名前は ASCII 1-16 字 (A-Z a-z 0-9 . _ -)、大文字化して返す。
+// BASIC 側 FSPEC と同じ文法・同じ検証。
+static bool copy_name(const char *s, char *out) {
+    size_t n = strlen(s);
+    if (n == 0 || n > NAME_MAX) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+               || (c >= '0' && c <= '9')
+               || c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+        out[i] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+    }
+    out[n] = '\0';
+    return true;
+}
+
+// 戻り値 false = 文法エラー。slot_out = -1 は「指定なし」、
+// name_out 空文字列は「名前なし」。
+static bool parse_filespec(const char *s, int *slot_out, char *name_out) {
+    *slot_out = -1;
+    name_out[0] = '\0';
+    if (!*s) {
+        return true;
+    }
+    const char *p = s;
+    int nd = 0;
+    int val = 0;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10 + (*p - '0');
+        nd++;
+        p++;
+    }
+    if (nd > 0 && *p == '\0') {  // "n"
+        if (nd > 2 || val >= (int)TAPE_SLOTS) {
+            return false;
+        }
+        *slot_out = val;
+        return true;
+    }
+    if (nd > 0 && *p == ':') {  // "n:name"
+        if (nd > 2 || val >= (int)TAPE_SLOTS) {
+            return false;
+        }
+        *slot_out = val;
+        return copy_name(p + 1, name_out);
+    }
+    return copy_name(s, name_out);  // "name"
+}
+
+static int lookup_name(const char *name) {
+    for (uint32_t i = 0; i < TAPE_SLOTS; i++) {
+        if (tape_name[i][0] && strcmp(tape_name[i], name) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+// LOAD コマンド。宛先スロット (slot < 0 は $0 へイメージとして)。
+// 先に "<バイト数10進> <BSD sum 16進> [名前]" のヘッダ行を受け、
+// 続く uuencode を復号しながら置き、バイト数と sum で照合する。
+// 名前の優先順位: コマンド行の名前 > ヘッダの名前 > 消去。
+static void cmd_load(int slot, const char *name) {
+    char line[80];
     if (slot >= 0) {
-        printf("LOAD TO SLOT %d\n", slot);
+        printf("LOAD TO SLOT %d%s%s\n", slot,
+               name[0] ? ":" : "", name);
     } else {
         printf("LOAD TO $0 (IMAGE)\n");
     }
-    printf("header: <count-dec> <sum-hex>, then uuencode data\n> ");
+    printf("header: <count-dec> <sum-hex> [name], then uuencode data\n> ");
     stdio_flush();
     cmd_read_line(line, sizeof line);
     char *end = NULL;
@@ -844,6 +1041,20 @@ static void cmd_load(void) {
         return;
     }
     unsigned long sum = strtoul(end, &end, 16);
+    char hdr_name[NAME_MAX + 1] = "";
+    while (*end == ' ') {
+        end++;
+    }
+    if (*end) {
+        char *sp = strchr(end, ' ');
+        if (sp) {
+            *sp = '\0';
+        }
+        if (!copy_name(end, hdr_name)) {
+            printf("NG: bad name in header\n");
+            return;
+        }
+    }
     size_t cap = slot >= 0 ? (size_t)TAPE_SIZE : (size_t)MEMORY_SIZE;
     if (count == 0 || count > cap) {
         printf("NG: bad count\n");
@@ -874,6 +1085,7 @@ static void cmd_load(void) {
         if (slot >= 0) {
             tape_rp[slot] = 0;
             tape_wp[slot] = 0;  // 中途半端な内容を有効にしない
+            tape_name[slot][0] = '\0';
             printf("slot %d cleared\n", slot);
         }
         return;
@@ -881,12 +1093,15 @@ static void cmd_load(void) {
     if (slot >= 0) {
         tape_rp[slot] = 0;
         tape_wp[slot] = (uint32_t)count;
+        const char *nm = name[0] ? name : hdr_name;
+        strcpy(tape_name[slot], nm);  // どちらも無ければ名前消去
     } else {
         current_image = &img_pc;
         img_pc.len = (size_t)count;
     }
     printf("OK: %lu bytes, sum %04X\n", count, s);
 }
+
 
 // Print one image's identity: name, byte count, and (when stamped)
 // its BSD sum and revision. Used by the boot list, the Load lines and
@@ -917,86 +1132,195 @@ static void print_image_list(void) {
     printf("[E] "); print_image_id(&img_e); printf("\n");
 }
 
+// DIR のカタログ本体。BASIC の FILES と同じ書式。
+static void print_catalog(void) {
+    for (uint32_t i = 0; i < TAPE_SLOTS; i++) {
+        uint32_t len = slot_length(i);
+        printf("%2lu %-17s%7lu %s", (unsigned long)i,
+               tape_name[i][0] ? tape_name[i] : "-",
+               (unsigned long)len,
+               i >= TAPE_PSRAM_SLOTS ? "R-" : "RW");
+        if (len > 0) {
+            printf(" %04X", (unsigned)slot_bsd_sum(i));
+        }
+        printf("\n");
+    }
+}
+
 static void cmd_status(void) {
     printf("IMAGE: ");
     print_image_id(current_image);
     printf(" (%c)\n", current_image->key ? current_image->key : '-');
-    printf("PENDING SLOT: %d\n", pending_slot);
-    for (uint32_t i = 0; i < TAPE_SLOTS; i++) {
-        printf("SLOT %lu: %lu bytes", (unsigned long)i,
-               (unsigned long)tape_wp[i]);
-        if (tape_wp[i] > 0) {
-            uint16_t s = 0;
-            for (uint32_t j = 0; j < tape_wp[i]; j++)
-                s = bsd_sum_update(s, TAPE_PSRAM[i * TAPE_SIZE + j]);
-            printf(", sum %04X", (unsigned)s);
-        }
-        printf("\n");
-    }
+    printf("CURRENT SLOT: %d\n", cur_slot);
+    print_catalog();
     printf("MC68K_CLK: %lu Hz, SYS: %lu Hz\n",
            (unsigned long)MC68K_CLK,
            (unsigned long)clock_get_hz(clk_sys));
 }
 
+static void print_help(void) {
+    printf("DIR            catalog of all slots\n");
+    printf("LOAD [spec]    receive into slot (spec: n / n:name / name;\n");
+    printf("               empty = current slot; $0 = image)\n");
+    printf("NAME spec      name a slot (name / n:name)\n");
+    printf("KILL spec      empty a PSRAM slot and clear its name\n");
+    printf("n:             select current slot (bare n works too)\n");
+    printf("E M R V        run EhBASIC / MS-BASIC / R2.6b / RVM\n");
+    printf("G              re-run current image (tape preserved)\n");
+    printf("S              status    Q  park    HELP  this list\n");
+}
+
+
 // true = current_image を実行する。false = Q (従来パークへ)。
-static bool command_loop(void) {
-    printf("CMD mode: E/M/R/V = select+run, 0-7 = slot, L = load, "
-           "S = status, G = go, Q = park\n");
+// プロンプトは選択スロット "<slot>> "。旧単キーは 1 文字
+// コマンドとして存続する (E/M/R/V/G/S/Q、L は LOAD の別名)。
+static bool shell_loop(void) {
+    char line[80];
     for (;;) {
-        if (pending_slot >= 0) {
-            printf("CMD[%d]> ", pending_slot);
-        } else {
-            printf("CMD> ");
-        }
+        printf("%d> ", cur_slot);
         stdio_flush();
-        int ch = cmd_getchar();
-        if (ch >= '0' && ch <= '7') {
-            pending_slot = ch - '0';
-            printf("%c\nSLOT %d\n", ch, pending_slot);
-            stdio_flush();
+        cmd_read_line(line, sizeof line);
+        // 動詞と引数に割る
+        char *verb = line;
+        while (*verb == ' ') {
+            verb++;
+        }
+        char *arg = verb;
+        while (*arg && *arg != ' ') {
+            arg++;
+        }
+        if (*arg) {
+            *arg++ = '\0';
+            while (*arg == ' ') {
+                arg++;
+            }
+        }
+        char *tail = arg + strlen(arg);
+        while (tail > arg && tail[-1] == ' ') {
+            *--tail = '\0';
+        }
+        if (!*verb) {
             continue;
         }
-        if (ch >= 'a' && ch <= 'z') {
-            ch += 'A' - 'a';
+        for (char *p = verb; *p; p++) {
+            if (*p >= 'a' && *p <= 'z') {
+                *p = (char)(*p - 'a' + 'A');
+            }
         }
-        switch (ch) {
-        case 'E':
-            printf("E\n");
+        // "n:" / 裸の "n": 選択スロット切替
+        {
+            int slot;
+            char name[NAME_MAX + 1];
+            size_t vl = strlen(verb);
+            bool colon = vl > 1 && verb[vl - 1] == ':';
+            if (colon) {
+                verb[vl - 1] = '\0';
+            }
+            if (parse_filespec(verb, &slot, name) && slot >= 0
+                    && !name[0] && !*arg) {
+                cur_slot = slot;
+                continue;
+            }
+            if (colon) {
+                verb[vl - 1] = ':';
+            }
+        }
+        if (strcmp(verb, "DIR") == 0) {
+            print_catalog();
+        } else if (strcmp(verb, "S") == 0) {
+            cmd_status();
+        } else if (strcmp(verb, "HELP") == 0) {
+            print_help();
+        } else if (strcmp(verb, "LOAD") == 0 || strcmp(verb, "L") == 0) {
+            if (strcmp(arg, "$0") == 0) {
+                cmd_load(-1, "");
+                continue;
+            }
+            int slot;
+            char name[NAME_MAX + 1];
+            if (!parse_filespec(arg, &slot, name)) {
+                printf("Bad filespec\n");
+                continue;
+            }
+            if (slot < 0 && name[0]) {
+                slot = lookup_name(name);  // 既存名はそのスロットへ
+            }
+            if (slot < 0) {
+                slot = cur_slot;  // 新規名は選択スロットへ
+            }
+            if (slot >= (int)TAPE_PSRAM_SLOTS) {
+                printf("FLASH slot is read-only\n");
+                continue;
+            }
+            cmd_load(slot, name);
+        } else if (strcmp(verb, "NAME") == 0) {
+            int slot;
+            char name[NAME_MAX + 1];
+            if (!parse_filespec(arg, &slot, name) || !name[0]) {
+                printf("Bad filespec\n");
+                continue;
+            }
+            if (slot < 0) {
+                slot = cur_slot;
+            }
+            strcpy(tape_name[slot], name);
+        } else if (strcmp(verb, "KILL") == 0) {
+            int slot;
+            char name[NAME_MAX + 1];
+            if (!*arg || !parse_filespec(arg, &slot, name)) {
+                printf("Bad filespec\n");
+                continue;
+            }
+            if (slot < 0) {
+                slot = lookup_name(name);
+                if (slot < 0) {
+                    printf("File not found\n");
+                    continue;
+                }
+            } else if (name[0] && tape_name[slot][0]
+                    && strcmp(tape_name[slot], name) != 0) {
+                printf("Name mismatch\n");
+                continue;
+            }
+            if (slot >= (int)TAPE_PSRAM_SLOTS) {
+                printf("FLASH slot is read-only\n");
+                continue;
+            }
+            tape_rp[slot] = 0;
+            tape_wp[slot] = 0;
+            tape_name[slot][0] = '\0';
+        } else if (strcmp(verb, "E") == 0) {
             current_image = &img_e;
             return true;
-        case 'M':
-            printf("M\n");
+        } else if (strcmp(verb, "M") == 0) {
             current_image = &img_m;
             return true;
-        case 'R':
-            printf("R\n");
+        } else if (strcmp(verb, "R") == 0) {
             current_image = &img_r;
             return true;
-        case 'V':
-            // slot 7 は保持する (仕込み直しはしない。決定 (3))。
-            printf("V\n");
+        } else if (strcmp(verb, "V") == 0) {
+            if (tape_wp[7] == 0) {
+                // 空のときだけ ASCIIART を仕込む (ユーザの
+                // ユニットは保持する)。
+                memcpy((void *)(TAPE_PSRAM + 7u * TAPE_SIZE),
+                       asciiart_unit, (size_t)asciiart_unit_size);
+                tape_rp[7] = 0;
+                tape_wp[7] = (uint32_t)asciiart_unit_size;
+                strcpy(tape_name[7], "ASCIIART.UNT");
+            }
             current_image = &img_v;
             return true;
-        case 'G':
-            printf("G\n");
+        } else if (strcmp(verb, "G") == 0) {
             return true;
-        case 'S':
-            printf("S\n");
-            cmd_status();
-            break;
-        case 'L':
-            printf("L\n");
-            cmd_load();
-            break;
-        case 'Q':
-            printf("Q\n");
+        } else if (strcmp(verb, "Q") == 0) {
             return false;
-        default:
-            break;  // CR/LF 等は無視
+        } else {
+            printf("Bad command or file name\n");
         }
         stdio_flush();
     }
 }
+
 
 // Core1 を作り直して current_image を走らせる (uart_task まで)。
 static void rerun_current(void) {
@@ -1078,67 +1402,16 @@ int main(void) {
     printf("EMUC68000-PGA2350B Rev1.0\n");
     printf("FW: %s\n", FW_REV);
     printf("ACIAD: %06X, ACIAC: %06X\n", ACIAD, ACIAC);
-    printf("TAPED: %06X, TAPE: %u slots x %u Byte (PSRAM)\n", TAPE_BASE, TAPE_SLOTS, TAPE_SIZE);
+    printf("TAPED: %06X, TAPE: %u slots x %u Byte (PSRAM 0-7 + FLASH 8-15)\n", TAPE_BASE, TAPE_SLOTS, TAPE_SIZE);
     printf("MEMORY: %d Byte\n", MEMORY_SIZE);
     printf("Start..\n");
     printf("QMI M1_TIMING: %08X -> %08X (300 MHz rescale)\n",
            (unsigned)qmi_m1_before, (unsigned)qmi_m1_after);
     images_init();
     print_image_list();
-    char boot_sel = boot_menu_select();
-    if (boot_sel == 'M') {
-        // MS-BASIC 68K (phase1, EXT1): $0 配置のイメージが先頭に
-        // リセットベクタ (SSP=$00030000, PC=$000001AE) を持つので、
-        // 0 番地へ置くだけ。以後の RESET-ON / Core1 起動 /
-        // クロック設定 / uart_task は EhBASIC 経路と完全共通。
-        print_load_line(&img_m);
-        load_to_memory(MSBASIC68K_C, (size_t)msbasic68k_c_size, 0x0000);
-    } else if (boot_sel == 'R') {
-        // MS-BASIC 68K R2 (再設計 R2+C1): 同じく $0 配置で、先頭に
-        // 自前のリセットベクタ (SSP=$00040000, PC=$000001B2) を持つ。
-        print_load_line(&img_r);
-        load_to_memory(msbasic68k_rd_c, (size_t)msbasic68k_rd_c_size, 0x0000);
-    } else if (boot_sel == 'V') {
-        // MS-BASIC 68K R3 (rvm ランタイム): 同じく $0 配置で、先頭に
-        // 自前のリセットベクタ (SSP=$00040000, PC=$000001B2) を持つ。
-        // RVM_BOOT はテープ slot 7 からユニットを読むので、CPU 起動前に
-        // コンパイル済み ASCIIART ユニットを slot 7 へ仕込んでおく。
-        // 仕込みがここなのは、tape_wp/tape_rp がファーム側 SRAM の
-        // 変数で、電源を切ると WP=0 に戻るため (パンチ→再起動は不可)。
-        print_load_line(&img_v);
-        load_to_memory(msbasic68k_rvm, (size_t)msbasic68k_rvm_size, 0x0000);
-        for (size_t i = 0; i < (size_t)asciiart_unit_size; i++) {
-            TAPE_PSRAM[7u * TAPE_SIZE + i] = asciiart_unit[i];
-        }
-        tape_rp[7] = 0;
-        tape_wp[7] = (uint32_t)asciiart_unit_size;
-        printf("slot7 unit stocked: %d bytes, sum %04X\n",
-               asciiart_unit_size, (unsigned)asciiart_unit_sum);
-    } else {
-        size_t test_len = 0;
-        const char *test_name = "test3";
-        const uint8_t *test_image = selected_test(&test_len, &test_name);
-        print_load_line(&img_e);
-        load_to_memory(test_image, test_len, 0x0000);
-    }
-    current_image = boot_sel == 'M' ? &img_m
-                  : boot_sel == 'R' ? &img_r
-                  : boot_sel == 'V' ? &img_v
-                                    : &img_e;
-
-    printf("RESET-ON\n");
-    sleep_ms(1);
-    printf("ROMエミュレータ起動 - Core1\n");
-    multicore_launch_core1(bus_emu);
-    sleep_ms(1);
-    reset_alarm_id = add_alarm_in_ms(2000, reset_off_alarm_callback, NULL, false);
-    if (reset_alarm_id < 0) {
-        panic("Failed to schedule RESET-OFF alarm");
-    }
-    uart_task();
-
-    // command mode (2026-12-04): Ctrl-\ 脱出のたびにここへ来る。
-    // Q を受けたときだけ従来のパークへ落ちる。
+    // shell (R2.6b): 純プロンプト制。起動直後からシェルで、
+    // イメージ起動は E/M/R/V/G コマンド。Ctrl-\ / SYSTEM 脱出の
+    // たびにここへ戻り、Q を受けたときだけ従来のパークへ落ちる。
     for (;;) {
         if (reset_alarm_id >= 0) {
             cancel_alarm(reset_alarm_id);
@@ -1150,11 +1423,12 @@ int main(void) {
         sleep_ms(500);
         printf("CLK-OFF\n");
         clk_stop();
-        if (!command_loop()) {
+        if (!shell_loop()) {
             break;
         }
         rerun_current();
     }
+
 
     if (true) {
         dump_trace();

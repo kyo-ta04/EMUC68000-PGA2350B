@@ -1,5 +1,47 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-05 R2.6b — DOS-BASIC スキン＋シェル化
+
+ベースは muse_develop `6faf328`（stage2-fix2）。設計は
+`redesign-r26b-dosbasic-skin-design-2026-12-05.md`（Kyo 承認
+「推奨で」＋空スロットはエラー＋純プロンプト）。
+
+変更ファイル:
+
+| ファイル | 中身 |
+|---|---|
+| `EMUC68000-PGA2350B.c` | シェル化（純プロンプト `<slot>> `、DIR / LOAD / NAME / KILL / E M R V / G / S / Q / HELP / `n:`）、名前表＋名前チャンネル（$80E107-$80E10B）、SYSCTL 退出、スロット 8-15（FLASH 後半 8MB）の均一化、LOAD ヘッダ名前欄、FW_REV `shell-2026-12-05` |
+| `msbasic68k-rd-c.c` | **26,422 バイト、sum 36719**、rev `R2.6b 2026-12-05`（ファイルスペック、FILES / KILL / WRITE# / SYSTEM、空スロット ?FC） |
+| `msbasic68k-rvm.c` | **28,314 バイト、sum 33546**、rev `R2.6b 2026-12-05`（RESLST 追加分のみ。ユニット形式は不変） |
+| `flash_slots.h` | **新規**。FLASH スロット 8-15 の焼き込みメタデータ（生成物。現状全スロット空） |
+
+起動後にこう見えるはず（照合用）:
+
+```
+EMUC68000-PGA2350B Rev1.0
+FW: shell-2026-12-05
+...
+IMAGES:
+[M] MS-BASIC 68K: <M のバイト数> bytes
+[R] MS-BASIC 68K R2.6b: 26422 bytes, sum 36719, rev R2.6b 2026-12-05
+[V] MS-BASIC 68K RVM: 28314 bytes, sum 33546, rev R2.6b 2026-12-05
+    slot7 unit: 321 bytes, sum A63D
+[E] test3: <E のバイト数> bytes
+RESET-ON
+CLK-OFF
+0>
+```
+
+- ブートメニューは廃止。起動直後からシェル（純プロンプト）。
+- `DIR` は全 16 スロットのカタログ（番号・名前・バイト数・R/W・sum）。
+  BASIC の `FILES` と同書式。FLASH 帯 8-15 は現状すべて空で `R-`。
+- `R` で BASIC 起動。`SYSTEM` または Ctrl-\ でシェルへ戻る。
+- `V` は slot7 が空のときだけ ASCIIART を仕込む（名前 ASCIIART.UNT）。
+- 検証: バッチゲート ALL PASS（スイート 625/625、strict 含む、
+  boss-compile ユニット一致）。生成 .c はホスト gcc でコンパイル確認。
+  ファーム .c 本体のビルドは従来どおりそちらでお願いします。
+- `MC68K_CLK` は触っていません。
+
 ## 更新 2026-12-05 fix2 — INPUT$ 件数バグ修正（[R] のみ）
 
 `INPUT$(n,#ch)` が件数を無視して EOF まで読んでいたバグの修正。
