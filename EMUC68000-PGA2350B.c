@@ -13,11 +13,13 @@
 //   GPIO 46     CLK      PWM, 50%
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hardware/clocks.h"
 #include "hardware/pwm.h"
 #include "hardware/structs/sio.h"
+#include "hardware/structs/qmi.h"  // QMI 300 MHz trial: M1_TIMING rescale
 #include "hardware/vreg.h"
 #include "pico/stdio_usb.h"
 #include "pico/stdlib.h"
@@ -25,7 +27,9 @@
 #include "tusb.h" // TinyUSB
 #include "ehbasic.h"  // EhBASIC program image
 #include "msbasic68k-c.h"  // MS-BASIC 68K program image, -c banner (triple boot, 'M')
-#include "msbasic68k_rd-c.h"  // MS-BASIC 68K R2 (redesign) image, -c banner (triple boot, 'R')
+#include "msbasic68k-rd-c.h"  // MS-BASIC 68K R2.6a (redesign) image, -c banner (triple boot, 'R')
+#include "msbasic68k_rvm.h"  // MS-BASIC 68K R3 (rvm runtime) image (quad boot, 'V')
+#include "asciiart_unit.h"  // compiled ASCIIART unit (MBC1), stocked into tape slot 7 on 'V'
 
 
 #define PIN_LDS   40u
@@ -307,6 +311,7 @@ static volatile bool __attribute__((section(".scratch_x"))) uart_tx_ready; // �
 static volatile bool __attribute__((section(".scratch_x"))) uart_rx_ready; // 受信完了フラグ (true=Ready, false=Empty)
 static volatile bool __attribute__((section(".scratch_x"))) exit_flag = false;
 static volatile bool reset_off_requested = false;
+static alarm_id_t reset_alarm_id = -1;  // command mode: 再走時のキャンセル用
 
 // --- 仮想紙テープ装置 (Step 1: PSRAM スロット 0-7 のみ) ---
 // レジスタ仕様と D1-D6 の決定は tape-step1-memo-2026-11-05.md が正本。
@@ -319,6 +324,10 @@ static volatile bool reset_off_requested = false;
 // (選択スロット=0、全スロット RP=WP=0、エラー=0)。触るのは Core1 のみ。
 #define TAPE_BASE   0x80E100u
 #define TAPE_SLOTS  8u
+
+// Firmware revision tag. Bump on every firmware change; printed at
+// boot so a screenshot identifies the exact firmware build.
+#define FW_REV "cmdmode-2026-12-05"
 #define TAPE_SIZE   0x100000u   // 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -606,11 +615,12 @@ static void dump_trace(void) {
 
 // ブートメニュー。USB CDC から BOOT_MENU_WAIT_MS の間だけキーを待つ。
 // 'M'/'m' = MS-BASIC 68K (phase1)、'R'/'r' = MS-BASIC 68K R2 (再設計)、
+// 'V'/'v' = MS-BASIC 68K R3 (rvm ランタイム、slot 7 のユニットを起動)、
 // 'E'/'e'・その他のキー・タイムアウトは既定の EhBASIC。
-// 最初に押されたキーで即決し、選択文字 (大文字 'M' / 'R' / 'E') を返す。
+// 最初に押されたキーで即決し、選択文字 (大文字 'M' / 'R' / 'V' / 'E') を返す。
 static char boot_menu_select(void) {
-    printf("Boot menu: [M] MS-BASIC 68K  /  [R] MS-BASIC 68K R2  /  [E] EhBASIC (default)\n");
-    printf("Press M or R within %us for MS-BASIC: ", BOOT_MENU_WAIT_MS / 1000u);
+    printf("Boot menu: [M] MS-BASIC 68K  /  [R] MS-BASIC 68K R2.6a  /  [V] MS-BASIC 68K RVM  /  [E] EhBASIC (default)\n");
+    printf("Press M, R or V within %us for MS-BASIC: ", BOOT_MENU_WAIT_MS / 1000u);
     stdio_flush();
     absolute_time_t deadline = make_timeout_time_ms(BOOT_MENU_WAIT_MS);
     while (!time_reached(deadline)) {
@@ -623,6 +633,9 @@ static char boot_menu_select(void) {
             if (ch == 'R' || ch == 'r') {
                 return 'R';
             }
+            if (ch == 'V' || ch == 'v') {
+                return 'V';
+            }
             return 'E';
         }
         sleep_ms(10);
@@ -631,10 +644,408 @@ static char boot_menu_select(void) {
     return 'E';
 }
 
+// ================= command mode (2026-12-04) =================
+// uart_task 脱出 (Ctrl-\) の後、従来のパークの代わりにここへ来る。
+// 設計: firmware-command-mode-design-2026-12-03.md。
+// Kyo 決定 (2026-12-04): (1) スロット指定は数字キー単独、
+// (2) ブートメニューは残す、(3) テープは再走で消さない
+// (消去は L の上書き等の明示操作のみ)。
+//
+// Core1 (bus_emu) は uart_task 脱出時に exit_flag で止まって
+// いるので、このループの間 tape statics と PSRAM へ Core0 から
+// 触ってよい (ブート時の 'V' 仕込みと同じ前提)。
+
+// === portable block: bsd_sum + uudecode (host test で検証する) ===
+// BSD sum: 16 ビットを右へ 1 回転してバイトを加える (家の規律。
+// bcomp.py の bsd_sum / BASIC 側 TSUM と同一)。
+static uint16_t bsd_sum_update(uint16_t s, uint8_t b) {
+    return (uint16_t)((s >> 1) + ((s & 1u) << 15) + b);
+}
+
+typedef void (*uud_sink_t)(uint8_t b, void *ctx);
+
+// uuencode のストリームデコーダ。1 文字ずつ食わせ、復号バイトを
+// sink へ流す。begin/end 行は読み飛ばす。長さ 0 の行 (` または
+// 先頭スペース) か、expected バイト出揃った行頭で done になる。
+typedef struct {
+    int state;          // 0=行頭, 1=グループ読み, 2=行末待ち, 3=行読み飛ばし
+    int line_left;      // この行で出す残りバイト数
+    uint8_t grp[4];
+    int ng;             // グループ内の文字数
+    uint32_t emitted;   // 出した合計バイト数
+    uint32_t expected;  // 0 = 不明。それ以外は完了判定に使う
+    bool done;
+} uud_t;
+
+static void uud_init(uud_t *u) {
+    memset(u, 0, sizeof *u);
+}
+
+static void uud_feed(uud_t *u, char ch, uud_sink_t sink, void *ctx) {
+    uint8_t c = (uint8_t)ch;
+    if (u->done) {
+        return;
+    }
+    switch (u->state) {
+    case 0:  // 行頭
+        if (c == '\r' || c == '\n') {
+            return;  // 空行
+        }
+        if (u->expected != 0 && u->emitted >= u->expected) {
+            u->done = true;
+            return;
+        }
+        if (c == '`') {  // 長さ 0 行 = データ終わり
+            u->done = true;
+            u->state = 3;
+            return;
+        }
+        if (c < ' ' || c > '_') {  // "begin "/"end" 等の行
+            u->state = 3;
+            return;
+        }
+        u->line_left = (int)c - ' ';
+        if (u->line_left == 0) {
+            u->done = true;
+            return;
+        }
+        u->ng = 0;
+        u->state = 1;
+        return;
+    case 1:  // グループ読み (4 文字 -> 3 バイト)
+        if (c == '\n') {  // 短い行: 行頭へ復帰 (最終照合で弾く)
+            u->state = 0;
+            return;
+        }
+        if (c == '\r') {
+            return;
+        }
+        u->grp[u->ng++] = (uint8_t)((c - ' ') & 63);
+        if (u->ng == 4) {
+            uint8_t b0 = (uint8_t)((u->grp[0] << 2) | (u->grp[1] >> 4));
+            uint8_t b1 = (uint8_t)((u->grp[1] << 4) | (u->grp[2] >> 2));
+            uint8_t b2 = (uint8_t)((u->grp[2] << 6) | u->grp[3]);
+            int emit = u->line_left >= 3 ? 3 : u->line_left;
+            if (emit > 0) { sink(b0, ctx); u->emitted++; }
+            if (emit > 1) { sink(b1, ctx); u->emitted++; }
+            if (emit > 2) { sink(b2, ctx); u->emitted++; }
+            u->line_left -= emit;
+            u->ng = 0;
+            if (u->line_left == 0) {
+                u->state = 2;
+            }
+        }
+        return;
+    case 2:  // 行末待ち
+        if (c == '\n') {
+            u->state = 0;
+        }
+        return;
+    default:  // 3: 行読み飛ばし
+        if (c == '\n') {
+            u->state = 0;
+        }
+        return;
+    }
+}
+// === end portable block ===
+
+typedef struct {
+    const uint8_t *data;  // NULL = PC から流し込み済み (memory に既にある)
+    size_t len;
+    const char *name;
+    char key;
+    long sum;             // BSD sum of the baked image; 0 = not stamped
+    const char *rev;      // revision label; NULL = not stamped
+} image_t;
+
+static image_t img_m, img_r, img_v, img_e, img_pc;
+static const image_t *current_image;
+static int pending_slot = -1;  // 直前の数字キー。L の宛先 (一回限り)
+
+static void images_init(void) {
+    size_t len = 0;
+    const char *name = "";
+    const uint8_t *e = selected_test(&len, &name);
+    img_e = (image_t){ e, len, name, 'E', 0, NULL };
+    img_m = (image_t){ MSBASIC68K_C, (size_t)msbasic68k_c_size, "MS-BASIC 68K", 'M', 0, NULL };
+    img_r = (image_t){ msbasic68k_rd_c, (size_t)msbasic68k_rd_c_size, "MS-BASIC 68K R2.6a", 'R', (long)msbasic68k_rd_c_sum, msbasic68k_rd_c_rev };
+    img_v = (image_t){ msbasic68k_rvm, (size_t)msbasic68k_rvm_size, "MS-BASIC 68K RVM", 'V', (long)msbasic68k_rvm_sum, msbasic68k_rvm_rev };
+    img_pc = (image_t){ NULL, 0, "PC IMAGE", 0, 0, NULL };
+    current_image = &img_e;
+}
+
+static int cmd_getchar(void) {
+    for (;;) {
+        int ch = getchar_timeout_us(10000);
+        if (ch >= 0) {
+            return ch;
+        }
+    }
+}
+
+static void cmd_read_line(char *buf, size_t cap) {
+    size_t n = 0;
+    for (;;) {
+        int ch = cmd_getchar();
+        if (ch == '\r' || ch == '\n') {
+            putchar_raw('\n');
+            stdio_flush();
+            break;
+        }
+        if (ch == 0x08 || ch == 0x7F) {
+            if (n > 0) {
+                n--;
+            }
+            continue;
+        }
+        if (n + 1 < cap) {
+            buf[n++] = (char)ch;
+            putchar_raw(ch);
+            stdio_flush();
+        }
+    }
+    buf[n] = '\0';
+}
+
+typedef struct {
+    uint8_t *dst;
+    size_t cap;
+    size_t n;
+} load_ctx_t;
+
+static void load_sink(uint8_t b, void *vctx) {
+    load_ctx_t *c = (load_ctx_t *)vctx;
+    if (c->n < c->cap) {
+        c->dst[c->n] = b;
+    }
+    c->n++;
+}
+
+// L コマンド。宛先は pending_slot (無ければ $0 へイメージとして)。
+// 先に "<バイト数10進> <BSD sum 16進>" のヘッダ行を受け、続く
+// uuencode を復号しながら置き、バイト数と sum で照合する。
+static void cmd_load(void) {
+    int slot = pending_slot;
+    pending_slot = -1;
+    char line[64];
+    if (slot >= 0) {
+        printf("LOAD TO SLOT %d\n", slot);
+    } else {
+        printf("LOAD TO $0 (IMAGE)\n");
+    }
+    printf("header: <count-dec> <sum-hex>, then uuencode data\n> ");
+    stdio_flush();
+    cmd_read_line(line, sizeof line);
+    char *end = NULL;
+    unsigned long count = strtoul(line, &end, 10);
+    if (end == line) {
+        printf("NG: bad header\n");
+        return;
+    }
+    unsigned long sum = strtoul(end, &end, 16);
+    size_t cap = slot >= 0 ? (size_t)TAPE_SIZE : (size_t)MEMORY_SIZE;
+    if (count == 0 || count > cap) {
+        printf("NG: bad count\n");
+        return;
+    }
+    load_ctx_t ctx = {
+        slot >= 0 ? (uint8_t *)(TAPE_PSRAM + (size_t)slot * TAPE_SIZE)
+                  : memory,
+        cap, 0
+    };
+    uud_t u;
+    uud_init(&u);
+    u.expected = (uint32_t)count;
+    while (!u.done) {
+        int ch = cmd_getchar();
+        uud_feed(&u, (char)ch, load_sink, &ctx);
+        if (ctx.n > count + 8192u) {
+            break;  // 暴走ガード
+        }
+    }
+    uint16_t s = 0;
+    for (unsigned long i = 0; i < count && i < ctx.n; i++) {
+        s = bsd_sum_update(s, ctx.dst[i]);
+    }
+    if (ctx.n != count || s != (uint16_t)sum) {
+        printf("NG: got %u bytes, sum %04X (want %lu bytes, sum %04lX)\n",
+               (unsigned)ctx.n, s, count, sum & 0xFFFFu);
+        if (slot >= 0) {
+            tape_rp[slot] = 0;
+            tape_wp[slot] = 0;  // 中途半端な内容を有効にしない
+            printf("slot %d cleared\n", slot);
+        }
+        return;
+    }
+    if (slot >= 0) {
+        tape_rp[slot] = 0;
+        tape_wp[slot] = (uint32_t)count;
+    } else {
+        current_image = &img_pc;
+        img_pc.len = (size_t)count;
+    }
+    printf("OK: %lu bytes, sum %04X\n", count, s);
+}
+
+// Print one image's identity: name, byte count, and (when stamped)
+// its BSD sum and revision. Used by the boot list, the Load lines and
+// the S command so any screenshot pins the exact baked generation.
+static void print_image_id(const image_t *im) {
+    printf("%s: %lu bytes", im->name, (unsigned long)im->len);
+    if (im->sum != 0) {
+        printf(", sum %ld", im->sum);
+    }
+    if (im->rev != NULL) {
+        printf(", rev %s", im->rev);
+    }
+}
+
+static void print_load_line(const image_t *im) {
+    printf("Load ");
+    print_image_id(im);
+    printf("\n");
+}
+
+static void print_image_list(void) {
+    printf("IMAGES:\n");
+    printf("[M] "); print_image_id(&img_m); printf("\n");
+    printf("[R] "); print_image_id(&img_r); printf("\n");
+    printf("[V] "); print_image_id(&img_v); printf("\n");
+    printf("    slot7 unit: %d bytes, sum %04X\n",
+           asciiart_unit_size, (unsigned)asciiart_unit_sum);
+    printf("[E] "); print_image_id(&img_e); printf("\n");
+}
+
+static void cmd_status(void) {
+    printf("IMAGE: ");
+    print_image_id(current_image);
+    printf(" (%c)\n", current_image->key ? current_image->key : '-');
+    printf("PENDING SLOT: %d\n", pending_slot);
+    for (uint32_t i = 0; i < TAPE_SLOTS; i++) {
+        printf("SLOT %lu: %lu bytes\n", (unsigned long)i,
+               (unsigned long)tape_wp[i]);
+    }
+    printf("MC68K_CLK: %lu Hz, SYS: %lu Hz\n",
+           (unsigned long)MC68K_CLK,
+           (unsigned long)clock_get_hz(clk_sys));
+}
+
+// true = current_image を実行する。false = Q (従来パークへ)。
+static bool command_loop(void) {
+    printf("CMD mode: E/M/R/V = select+run, 0-7 = slot, L = load, "
+           "S = status, G = go, Q = park\n");
+    for (;;) {
+        if (pending_slot >= 0) {
+            printf("CMD[%d]> ", pending_slot);
+        } else {
+            printf("CMD> ");
+        }
+        stdio_flush();
+        int ch = cmd_getchar();
+        if (ch >= '0' && ch <= '7') {
+            pending_slot = ch - '0';
+            printf("%c\nSLOT %d\n", ch, pending_slot);
+            stdio_flush();
+            continue;
+        }
+        if (ch >= 'a' && ch <= 'z') {
+            ch += 'A' - 'a';
+        }
+        switch (ch) {
+        case 'E':
+            printf("E\n");
+            current_image = &img_e;
+            return true;
+        case 'M':
+            printf("M\n");
+            current_image = &img_m;
+            return true;
+        case 'R':
+            printf("R\n");
+            current_image = &img_r;
+            return true;
+        case 'V':
+            // slot 7 は保持する (仕込み直しはしない。決定 (3))。
+            printf("V\n");
+            current_image = &img_v;
+            return true;
+        case 'G':
+            printf("G\n");
+            return true;
+        case 'S':
+            printf("S\n");
+            cmd_status();
+            break;
+        case 'L':
+            printf("L\n");
+            cmd_load();
+            break;
+        case 'Q':
+            printf("Q\n");
+            return false;
+        default:
+            break;  // CR/LF 等は無視
+        }
+        stdio_flush();
+    }
+}
+
+// Core1 を作り直して current_image を走らせる (uart_task まで)。
+static void rerun_current(void) {
+    if (current_image->data != NULL) {
+        print_load_line(current_image);
+        load_to_memory(current_image->data, current_image->len, 0x0000);
+    } else {
+        printf("Run %s (already in memory)\n", current_image->name);
+    }
+    printf("RESET-ON\n");
+    gpio_put(PIN_RESET, 0);
+    sleep_ms(1);
+    printf("ROMエミュレータ起動 - Core1\n");
+    clk_start();
+    multicore_reset_core1();
+    multicore_launch_core1(bus_emu);
+    sleep_ms(1);
+    reset_alarm_id = add_alarm_in_ms(2000, reset_off_alarm_callback, NULL, false);
+    if (reset_alarm_id < 0) {
+        panic("Failed to schedule RESET-OFF alarm");
+    }
+    uart_task();
+}
+
 int main(void) {
     vreg_set_voltage(VREG_VOLTAGE_1_30);
     sleep_ms(10);
-    set_sys_clock_khz(150000, true);  // (a) PSRAM QMI timing: auto-init assumes boot clk_sys; keep 150 MHz (Step 1 proven)
+    uint32_t qmi_m1_before = 0, qmi_m1_after = 0;
+    set_sys_clock_khz(300000, true);  // (b) QMI 300 MHz trial: raise, then rescale M1 below
+    // hardware_psram auto-init computed QMI M1_TIMING at the 150 MHz
+    // boot clock. Every field rescaled here is denominated in
+    // sys-clock units, so doubling clk_sys means doubling each field
+    // to keep the exact waveform of the proven 150 MHz configuration:
+    // CLKDIV 2->4 (SCK stays 75 MHz), RXDELAY 2->4 (sample point
+    // stays ~6.7 ns), MIN_DESELECT 2->4, MAX_SELECT 18->36 (CS limit
+    // stays 7.68 us). Other fields (COOLDOWN/PAGEBREAK/SELECT_*) are
+    // not read-sampling or minimum-time parameters; left as computed.
+    // Expected: M1_TIMING 0x60242202 -> 0x60484404 (printed at banner).
+    {
+        uint32_t m1 = qmi_hw->m[1].timing;
+        qmi_m1_before = m1;
+        uint32_t m1n = m1 & ~(QMI_M1_TIMING_CLKDIV_BITS | QMI_M1_TIMING_RXDELAY_BITS
+                            | QMI_M1_TIMING_MIN_DESELECT_BITS | QMI_M1_TIMING_MAX_SELECT_BITS);
+        m1n |= (((m1 & QMI_M1_TIMING_CLKDIV_BITS) >> QMI_M1_TIMING_CLKDIV_LSB) * 2)
+               << QMI_M1_TIMING_CLKDIV_LSB;
+        m1n |= (((m1 & QMI_M1_TIMING_RXDELAY_BITS) >> QMI_M1_TIMING_RXDELAY_LSB) * 2)
+               << QMI_M1_TIMING_RXDELAY_LSB;
+        m1n |= (((m1 & QMI_M1_TIMING_MIN_DESELECT_BITS) >> QMI_M1_TIMING_MIN_DESELECT_LSB) * 2)
+               << QMI_M1_TIMING_MIN_DESELECT_LSB;
+        m1n |= (((m1 & QMI_M1_TIMING_MAX_SELECT_BITS) >> QMI_M1_TIMING_MAX_SELECT_LSB) * 2)
+               << QMI_M1_TIMING_MAX_SELECT_LSB;
+        qmi_hw->m[1].timing = m1n;
+        qmi_m1_after = m1n;
+        volatile uint8_t dummy = *(volatile uint8_t *)0x15000000u;  // settle: dummy PSRAM read
+        (void)dummy;
+    }
 
     stdio_init_all();
 
@@ -658,46 +1069,85 @@ int main(void) {
     }
 
     printf("EMUC68000-PGA2350B Rev1.0\n");
+    printf("FW: %s\n", FW_REV);
     printf("ACIAD: %06X, ACIAC: %06X\n", ACIAD, ACIAC);
     printf("TAPED: %06X, TAPE: %u slots x %u Byte (PSRAM)\n", TAPE_BASE, TAPE_SLOTS, TAPE_SIZE);
     printf("MEMORY: %d Byte\n", MEMORY_SIZE);
     printf("Start..\n");
+    printf("QMI M1_TIMING: %08X -> %08X (300 MHz rescale)\n",
+           (unsigned)qmi_m1_before, (unsigned)qmi_m1_after);
+    images_init();
+    print_image_list();
     char boot_sel = boot_menu_select();
     if (boot_sel == 'M') {
         // MS-BASIC 68K (phase1, EXT1): $0 配置のイメージが先頭に
         // リセットベクタ (SSP=$00030000, PC=$000001AE) を持つので、
         // 0 番地へ置くだけ。以後の RESET-ON / Core1 起動 /
         // クロック設定 / uart_task は EhBASIC 経路と完全共通。
-        printf("Load MS-BASIC 68K\n");
+        print_load_line(&img_m);
         load_to_memory(MSBASIC68K_C, (size_t)msbasic68k_c_size, 0x0000);
     } else if (boot_sel == 'R') {
         // MS-BASIC 68K R2 (再設計 R2+C1): 同じく $0 配置で、先頭に
         // 自前のリセットベクタ (SSP=$00040000, PC=$000001B2) を持つ。
-        printf("Load MS-BASIC 68K R2\n");
-        load_to_memory(MSBASIC68K_RD_C, (size_t)msbasic68k_rd_c_size, 0x0000);
+        print_load_line(&img_r);
+        load_to_memory(msbasic68k_rd_c, (size_t)msbasic68k_rd_c_size, 0x0000);
+    } else if (boot_sel == 'V') {
+        // MS-BASIC 68K R3 (rvm ランタイム): 同じく $0 配置で、先頭に
+        // 自前のリセットベクタ (SSP=$00040000, PC=$000001B2) を持つ。
+        // RVM_BOOT はテープ slot 7 からユニットを読むので、CPU 起動前に
+        // コンパイル済み ASCIIART ユニットを slot 7 へ仕込んでおく。
+        // 仕込みがここなのは、tape_wp/tape_rp がファーム側 SRAM の
+        // 変数で、電源を切ると WP=0 に戻るため (パンチ→再起動は不可)。
+        print_load_line(&img_v);
+        load_to_memory(msbasic68k_rvm, (size_t)msbasic68k_rvm_size, 0x0000);
+        for (size_t i = 0; i < (size_t)asciiart_unit_size; i++) {
+            TAPE_PSRAM[7u * TAPE_SIZE + i] = asciiart_unit[i];
+        }
+        tape_rp[7] = 0;
+        tape_wp[7] = (uint32_t)asciiart_unit_size;
+        printf("slot7 unit stocked: %d bytes, sum %04X\n",
+               asciiart_unit_size, (unsigned)asciiart_unit_sum);
     } else {
         size_t test_len = 0;
         const char *test_name = "test3";
         const uint8_t *test_image = selected_test(&test_len, &test_name);
-        printf("Load %s\n", test_name);
+        print_load_line(&img_e);
         load_to_memory(test_image, test_len, 0x0000);
     }
+    current_image = boot_sel == 'M' ? &img_m
+                  : boot_sel == 'R' ? &img_r
+                  : boot_sel == 'V' ? &img_v
+                                    : &img_e;
 
     printf("RESET-ON\n");
     sleep_ms(1);
-    printf("ROM/RAM/IO emulator startup - Core1\n");
+    printf("ROMエミュレータ起動 - Core1\n");
     multicore_launch_core1(bus_emu);
     sleep_ms(1);
-    if (add_alarm_in_ms(2000, reset_off_alarm_callback, NULL, false) < 0) {
+    reset_alarm_id = add_alarm_in_ms(2000, reset_off_alarm_callback, NULL, false);
+    if (reset_alarm_id < 0) {
         panic("Failed to schedule RESET-OFF alarm");
     }
     uart_task();
 
-    printf("RESET-ON\n");
-    gpio_put(PIN_RESET, 0);
-    sleep_ms(500);
-    printf("CLK-OFF\n");
-    clk_stop();
+    // command mode (2026-12-04): Ctrl-\ 脱出のたびにここへ来る。
+    // Q を受けたときだけ従来のパークへ落ちる。
+    for (;;) {
+        if (reset_alarm_id >= 0) {
+            cancel_alarm(reset_alarm_id);
+            reset_alarm_id = -1;
+        }
+        reset_off_requested = false;
+        printf("RESET-ON\n");
+        gpio_put(PIN_RESET, 0);
+        sleep_ms(500);
+        printf("CLK-OFF\n");
+        clk_stop();
+        if (!command_loop()) {
+            break;
+        }
+        rerun_current();
+    }
 
     if (true) {
         dump_trace();
