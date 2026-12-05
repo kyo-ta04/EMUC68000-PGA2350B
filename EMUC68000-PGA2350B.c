@@ -66,7 +66,8 @@
 #define MEMADRS_MASK 0x3FFFFu
 
 #define DUMP_MAX    500
-#define MC68K_CLK   1000000u  // Kyo bench setting: 1 MHz (Rev1.1 tree matches)
+// #define MC68K_CLK   1000000u  // Kyo bench setting: 1 MHz (Rev1.1 tree matches)
+#define MC68K_CLK   5000000u  // Kyo bench setting: 5 MHz (Rev1.1 tree matches)
 #define CLK_BOOT_HZ 100000u
 
 // イメージ選択はシェルの E/M/R/V コマンド (R2.6b、純プロンプト制)。
