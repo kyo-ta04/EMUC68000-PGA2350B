@@ -11,7 +11,7 @@ const uint8_t msbasic68k_rvm[] = {
 
 // MS-BASIC 68K for EMUC68000-PGA2350B
 // Load address $00000; the image carries its own reset vectors.
-// 28180 bytes, BSD sum 31895, rev R2.6a-stage2-fix1 2026-12-05
+// 28180 bytes, BSD sum 31895, rev R2.6a-stage2-fix2 2026-12-05
 // 0x0000 (image offset = absolute address)
   0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,  // 00
   0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,  // 10
@@ -1779,4 +1779,4 @@ const uint8_t msbasic68k_rvm[] = {
 
 const int msbasic68k_rvm_size = sizeof(msbasic68k_rvm);
 const int msbasic68k_rvm_sum = 31895;
-const char msbasic68k_rvm_rev[] = "R2.6a-stage2-fix1 2026-12-05";
+const char msbasic68k_rvm_rev[] = "R2.6a-stage2-fix2 2026-12-05";
