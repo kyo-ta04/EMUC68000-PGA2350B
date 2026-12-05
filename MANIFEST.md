@@ -1,5 +1,18 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-05 fix1 — RVM FOR 奇数アドレス修正
+
+実機でのみ V（RVM）が落ちていた件の修正。原因: RVM_FORF／FORI が
+4 バイトの出口オペランドを `MOVE.L (A5),-(SP)` で読んでおり、バイト
+詰めのコード列でオペランドが奇数アドレスに来ると実機 68000 が
+アドレスエラー例外を起こしていた（sim の通常 emu は再現しない）。
+修正: オペランドを D0 にバイト単位で組み立ててからロングで積む。
+rvm イメージが 28,134／2655 → **28,180／31895** に変わり、rev は
+両イメージとも `R2.6a-stage2-fix1 2026-12-05`。rd-c の中身
+（25,100／20004）は不変で rev のみ更新。検証: バッチゲート ALL PASS
+＋ 新設の emu_strict ゲート（midboss-strict／asciiart-strict）PASS。
+ファーム .c 本体はこの更新では無変更。
+
 承認済み変更案 `image-rev-proposal-2026-12-05.md`（推奨どおり＋食い違い対策
 セット）の実施分。68K 側・sim 側は無変更。
 
@@ -16,9 +29,9 @@
 | ファイル | 扱い | 中身 |
 |---|---|---|
 | `EMUC68000-PGA2350B.c` | 差し替え | FW_REV 表示、起動時イメージ一覧、Load 行と S への size/sum/rev 追加、include 名変更 |
-| `msbasic68k-rd-c.c` | **新規**（旧 `msbasic68k_rd-c.c` と差し替え） | 25,100 バイト、sum 20004、rev `R2.6a-stage2 2026-12-04` |
+| `msbasic68k-rd-c.c` | **新規**（旧 `msbasic68k_rd-c.c` と差し替え） | 25,100 バイト、sum 20004、rev `R2.6a-stage2-fix1 2026-12-05` |
 | `msbasic68k-rd-c.h` | **新規**（旧 `msbasic68k_rd-c.h` と差し替え） | extern: `msbasic68k_rd_c[] / _size / _sum / _rev` |
-| `msbasic68k-rvm.c` | 差し替え | 28,134 バイト、sum 2655、rev `R2.6a-stage2 2026-12-04` |
+| `msbasic68k-rvm.c` | 差し替え | 28,180 バイト、sum 31895、rev `R2.6a-stage2-fix1 2026-12-05` |
 | `msbasic68k_rvm.h` | 差し替え | `_sum / _rev` の extern を追加 |
 | `asciiart_unit.c` | 差し替え | 321 バイト、sum A63D、`asciiart_unit_sum` を追加 |
 | `asciiart_unit.h` | 差し替え | `asciiart_unit_sum` の extern を追加 |
@@ -45,16 +58,16 @@ FW: cmdmode-2026-12-05
 ...
 IMAGES:
 [M] MS-BASIC 68K: <M のバイト数> bytes
-[R] MS-BASIC 68K R2.6a: 25100 bytes, sum 20004, rev R2.6a-stage2 2026-12-04
-[V] MS-BASIC 68K RVM: 28134 bytes, sum 2655, rev R2.6a-stage2 2026-12-04
+[R] MS-BASIC 68K R2.6a: 25100 bytes, sum 20004, rev R2.6a-stage2-fix1 2026-12-05
+[V] MS-BASIC 68K RVM: 28180 bytes, sum 31895, rev R2.6a-stage2-fix1 2026-12-05
     slot7 unit: 321 bytes, sum A63D
 [E] test3: <E のバイト数> bytes
 Boot menu: [M] MS-BASIC 68K  /  [R] MS-BASIC 68K R2.6a  /  [V] MS-BASIC 68K RVM  /  [E] EhBASIC (default)
 ```
 
-- V 選択時: `Load MS-BASIC 68K RVM: 28134 bytes, sum 2655, rev ...` の後に
+- V 選択時: `Load MS-BASIC 68K RVM: 28180 bytes, sum 31895, rev ...` の後に
   `slot7 unit stocked: 321 bytes, sum A63D`。
-- S コマンド: `IMAGE: MS-BASIC 68K RVM: 28134 bytes, sum 2655, rev R2.6a-stage2 2026-12-04 (V)`。
+- S コマンド: `IMAGE: MS-BASIC 68K RVM: 28180 bytes, sum 31895, rev R2.6a-stage2-fix1 2026-12-05 (V)`。
 - 確認手順（対策 #5）: 再ビルド後の最初は、この起動表示か S の写真で
   上記と照合してから機能確認に入ってください。
 - `MC68K_CLK` は 5000000u のまま触っていません。
