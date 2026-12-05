@@ -307,6 +307,8 @@ static volatile uint8_t __attribute__((section(".scratch_x"))) uart_tx_data; // 
 static volatile uint8_t __attribute__((section(".scratch_x"))) uart_rx_data; // 受信データバッファ(PicoからZ80へ: 1バイト)
 static volatile bool __attribute__((section(".scratch_x"))) uart_tx_ready; // 送信可フラグ (true=Ready, false=Busy)
 static volatile bool __attribute__((section(".scratch_x"))) uart_rx_ready; // 受信完了フラグ (true=Ready, false=Empty)
+static uint8_t rx_ring[64];
+static unsigned rx_ring_head, rx_ring_tail;
 static volatile bool __attribute__((section(".scratch_x"))) exit_flag = false;
 static volatile bool reset_off_requested = false;
 static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
@@ -333,7 +335,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "shell-2026-12-05"
+#define FW_REV "shell-2026-12-05-2"
 #define TAPE_SIZE   0x100000u   // 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -346,20 +348,23 @@ static bool     tape_error;
 // 登録/照会時に大文字化する (正規化はファームの仕事)。
 #define NAME_MAX 16u
 static char tape_name[TAPE_SLOTS][NAME_MAX + 1];
+static uint32_t tape_name_len[TAPE_SLOTS];
+static uint16_t slot_sum[TAPE_SLOTS];  // 増分維持の BSD sum
 static char name_buf[NAME_MAX + 1];
 static uint32_t name_len;       // name_buf のバイト数
 static uint32_t name_rp;        // NAMEDAT 読みカーソル
 static uint8_t name_stat;       // 直前コマンドの結果
 static uint16_t name_sum;       // CMD 5 の BSD sum
+static bool name_direct;        // NAMEDAT 書き込み先が選択スロットの名前
+static bool name_from_slot;     // NAMEDAT 読み出し元が選択スロットの名前
 
 static inline bool tape_is_flash(void) {
     return tape_slot >= TAPE_PSRAM_SLOTS;
 }
 
 static inline uint32_t tape_length(void) {
-    if (tape_is_flash()) {
-        return flash_slot_len[tape_slot - TAPE_PSRAM_SLOTS];
-    }
+    // FLASH 帯も tape_wp に長さを入れてある (images_init)。
+    // バス周期内で XIP フラッシュを読まないため。
     return tape_wp[tape_slot];
 }
 
@@ -372,13 +377,13 @@ static inline const volatile uint8_t *tape_data_ptr(uint32_t slot) {
 }
 
 static inline uint32_t slot_length(uint32_t slot) {
-    if (slot >= TAPE_PSRAM_SLOTS) {
-        return flash_slot_len[slot - TAPE_PSRAM_SLOTS];
-    }
     return tape_wp[slot];
 }
 
-static uint16_t bsd_sum_update(uint16_t s, uint8_t b);  // 前方宣言
+// BSD sum: 16 ビットを右へ 1 回転してバイトを加える (家の規律)。
+static inline uint16_t bsd_sum_update(uint16_t s, uint8_t b) {
+    return (uint16_t)((s >> 1) + ((s & 1u) << 15) + b);
+}
 
 static uint16_t slot_bsd_sum(uint32_t slot) {
     const volatile uint8_t *p = tape_data_ptr(slot);
@@ -390,56 +395,47 @@ static uint16_t slot_bsd_sum(uint32_t slot) {
     return s;
 }
 
-static void name_normalize(void) {
-    for (uint32_t i = 0; i < name_len; i++) {
-        if (name_buf[i] >= 'a' && name_buf[i] <= 'z') {
-            name_buf[i] = (char)(name_buf[i] - 'a' + 'A');
-        }
-    }
-    name_buf[name_len] = '\0';
-}
-
-// 名前チャンネルのコマンド (NAMECMD 書き込み)。
-// 0 バッファ消去 / 1 選択スロットへ登録 / 2 照会 /
-// 3 選択スロットの名前消去 / 4 選択スロットの名前をバッファへ /
-// 5 選択スロットの BSD sum を SUMLO/SUMHI へ。
-// 結果は NAMESTAT 読み: 照会はスロット番号か $FF、
-// CMD 4 は名前長、その他は 0 (成功) か $FF。
-static void tape_name_command(uint8_t v) {
+// 名前チャンネルのコマンド (NAMECMD 書き込み)。全コマンド
+// O(1) でバス周期内に収めること (重い処理は BASIC 側で回す)。
+// 0 バッファ消去 / 1 登録終了 / 3 選択スロットの名前消去 /
+// 4 選択スロットの名前読み出し開始 (NAMESTAT = 名前長) /
+// 5 選択スロットの BSD sum を SUMLO/SUMHI へ /
+// 6 登録開始 (以降の NAMEDAT 書き込みが選択スロットの名前へ
+//    直接入り、大文字化もその場でやる)。
+// 照会 (名前 -> スロット) は BASIC 側が CMD 4 で全スロットを
+// 走査して行う。
+static void __time_critical_func(tape_name_command(uint8_t v)) {
     switch (v) {
     case 0:
         name_len = 0;
         name_rp = 0;
         name_buf[0] = '\0';
+        name_direct = false;
+        name_from_slot = false;
         name_stat = 0;
         break;
     case 1:
-        name_normalize();
-        memcpy(tape_name[tape_slot], name_buf, name_len + 1);
+        name_direct = false;
         name_stat = 0;
-        break;
-    case 2:
-        name_normalize();
-        name_stat = 0xFF;
-        for (uint32_t i = 0; i < TAPE_SLOTS; i++) {
-            if (name_len && strcmp(tape_name[i], name_buf) == 0) {
-                name_stat = (uint8_t)i;
-                break;
-            }
-        }
         break;
     case 3:
         tape_name[tape_slot][0] = '\0';
+        tape_name_len[tape_slot] = 0;
         name_stat = 0;
         break;
     case 4:
-        strcpy(name_buf, tape_name[tape_slot]);
-        name_len = (uint32_t)strlen(name_buf);
         name_rp = 0;
-        name_stat = (uint8_t)name_len;
+        name_from_slot = true;
+        name_stat = (uint8_t)tape_name_len[tape_slot];
         break;
     case 5:
-        name_sum = slot_bsd_sum(tape_slot);
+        name_sum = slot_sum[tape_slot];
+        name_stat = 0;
+        break;
+    case 6:
+        tape_name[tape_slot][0] = '\0';
+        tape_name_len[tape_slot] = 0;
+        name_direct = true;
         name_stat = 0;
         break;
     default:
@@ -481,6 +477,7 @@ static inline void tape_write_data(uint8_t v) {
     }
     TAPE_PSRAM[tape_slot * TAPE_SIZE + tape_wp[tape_slot]] = v;
     tape_wp[tape_slot]++;
+    slot_sum[tape_slot] = bsd_sum_update(slot_sum[tape_slot], v);
 }
 
 static inline void tape_select(uint8_t v) {
@@ -502,6 +499,7 @@ static inline void tape_command(uint8_t v) {
         } else {
             tape_wp[tape_slot] = 0;  // 新規テープ
             tape_rp[tape_slot] = 0;
+            slot_sum[tape_slot] = 0;
         }
     }
     // D5: 未定義 CMD は無視
@@ -563,9 +561,15 @@ void __time_critical_func(bus_emu(void)) {
                             } else if (reg == 4u) {
                                 r = tape_len_byte(1);
                             } else if (reg == 6u) {
-                                // NAMEDAT: バッファの次バイト
-                                r = name_rp < name_len
-                                    ? (uint8_t)name_buf[name_rp++] : 0;
+                                // NAMEDAT: 名前の次バイト
+                                if (name_from_slot) {
+                                    r = name_rp < tape_name_len[tape_slot]
+                                        ? (uint8_t)tape_name[tape_slot][name_rp++]
+                                        : 0;
+                                } else {
+                                    r = name_rp < name_len
+                                        ? (uint8_t)name_buf[name_rp++] : 0;
+                                }
                             } else if (reg == 8u) {
                                 r = (uint8_t)(name_sum & 0xFFu);  // SUMLO
                             }
@@ -590,8 +594,18 @@ void __time_critical_func(bus_emu(void)) {
                             if (reg == 2u) {
                                 tape_command(v);
                             } else if (reg == 6u) {
-                                // NAMEDAT: 名前バッファへ追加
-                                if (name_len < NAME_MAX) {
+                                // NAMEDAT: 名前へ追加 (大文字化込み)
+                                if (v >= 'a' && v <= 'z') {
+                                    v = (uint8_t)(v - 'a' + 'A');
+                                }
+                                if (name_direct) {
+                                    uint32_t n = tape_name_len[tape_slot];
+                                    if (n < NAME_MAX) {
+                                        tape_name[tape_slot][n] = (char)v;
+                                        tape_name[tape_slot][n + 1] = '\0';
+                                        tape_name_len[tape_slot] = n + 1;
+                                    }
+                                } else if (name_len < NAME_MAX) {
                                     name_buf[name_len++] = (char)v;
                                     name_buf[name_len] = '\0';
                                 }
@@ -709,13 +723,24 @@ void uart_task(void) {
             acia_output_usb(uart_tx_data);
             uart_tx_ready = true; // 送信完了（readyに戻す）
         }
-        if (!uart_rx_ready) {
+        // 受信は常に吸い上げる: 68K が RX を消費しない状態でも
+        // Ctrl-\\ が未読バイトの後ろに埋まらないようにする
+        // (2026-12-05 実機ハング時に脱出できなかった)。
+        {
             int ch = getchar_timeout_us(0);
+            if (ch == 0x1C) {
+                break;
+            }
             if (ch >= 0) {
-                if (ch == 0x1C) { // Ctrl-\で終了
-                    break;
+                unsigned next = (rx_ring_head + 1u) & 63u;
+                if (next != rx_ring_tail) {
+                    rx_ring[rx_ring_head] = (uint8_t)ch;
+                    rx_ring_head = next;
                 }
-                uart_rx_data = (uint8_t)ch;
+            }
+            if (!uart_rx_ready && rx_ring_tail != rx_ring_head) {
+                uart_rx_data = rx_ring[rx_ring_tail];
+                rx_ring_tail = (rx_ring_tail + 1u) & 63u;
                 uart_rx_ready = true;
             }
         }
@@ -770,12 +795,6 @@ static void dump_trace(void) {
 // 触ってよい (シェル動作中は 68K 停止、競合なし)。
 
 // === portable block: bsd_sum + uudecode (host test で検証する) ===
-// BSD sum: 16 ビットを右へ 1 回転してバイトを加える (家の規律。
-// bcomp.py の bsd_sum / BASIC 側 TSUM と同一)。
-static uint16_t bsd_sum_update(uint16_t s, uint8_t b) {
-    return (uint16_t)((s >> 1) + ((s & 1u) << 15) + b);
-}
-
 typedef void (*uud_sink_t)(uint8_t b, void *ctx);
 
 // uuencode のストリームデコーダ。1 文字ずつ食わせ、復号バイトを
@@ -888,9 +907,13 @@ static void images_init(void) {
     img_pc = (image_t){ NULL, 0, "PC IMAGE", 0, 0, NULL };
     current_image = &img_e;
     for (uint32_t i = 0; i < TAPE_PSRAM_SLOTS; i++) {
+        uint32_t slot = TAPE_PSRAM_SLOTS + i;
+        tape_wp[slot] = flash_slot_len[i];  // 長さは SRAM 側に持つ
+        slot_sum[slot] = flash_slot_sum[i];
         if (flash_slot_name[i]) {
-            strncpy(tape_name[TAPE_PSRAM_SLOTS + i],
-                    flash_slot_name[i], NAME_MAX);
+            strncpy(tape_name[slot], flash_slot_name[i], NAME_MAX);
+            tape_name[slot][NAME_MAX] = '\0';
+            tape_name_len[slot] = (uint32_t)strlen(tape_name[slot]);
         }
     }
 }
@@ -1085,7 +1108,9 @@ static void cmd_load(int slot, const char *name) {
         if (slot >= 0) {
             tape_rp[slot] = 0;
             tape_wp[slot] = 0;  // 中途半端な内容を有効にしない
+            slot_sum[slot] = 0;
             tape_name[slot][0] = '\0';
+            tape_name_len[slot] = 0;
             printf("slot %d cleared\n", slot);
         }
         return;
@@ -1093,8 +1118,10 @@ static void cmd_load(int slot, const char *name) {
     if (slot >= 0) {
         tape_rp[slot] = 0;
         tape_wp[slot] = (uint32_t)count;
+        slot_sum[slot] = s;
         const char *nm = name[0] ? name : hdr_name;
         strcpy(tape_name[slot], nm);  // どちらも無ければ名前消去
+        tape_name_len[slot] = (uint32_t)strlen(nm);
     } else {
         current_image = &img_pc;
         img_pc.len = (size_t)count;
@@ -1141,7 +1168,7 @@ static void print_catalog(void) {
                (unsigned long)len,
                i >= TAPE_PSRAM_SLOTS ? "R-" : "RW");
         if (len > 0) {
-            printf(" %04X", (unsigned)slot_bsd_sum(i));
+            printf(" %04X", (unsigned)slot_sum[i]);
         }
         printf("\n");
     }
@@ -1264,6 +1291,7 @@ static bool shell_loop(void) {
                 slot = cur_slot;
             }
             strcpy(tape_name[slot], name);
+            tape_name_len[slot] = (uint32_t)strlen(name);
         } else if (strcmp(verb, "KILL") == 0) {
             int slot;
             char name[NAME_MAX + 1];
@@ -1288,7 +1316,9 @@ static bool shell_loop(void) {
             }
             tape_rp[slot] = 0;
             tape_wp[slot] = 0;
+            slot_sum[slot] = 0;
             tape_name[slot][0] = '\0';
+            tape_name_len[slot] = 0;
         } else if (strcmp(verb, "E") == 0) {
             current_image = &img_e;
             return true;
@@ -1306,7 +1336,9 @@ static bool shell_loop(void) {
                        asciiart_unit, (size_t)asciiart_unit_size);
                 tape_rp[7] = 0;
                 tape_wp[7] = (uint32_t)asciiart_unit_size;
+                slot_sum[7] = slot_bsd_sum(7);
                 strcpy(tape_name[7], "ASCIIART.UNT");
+                tape_name_len[7] = 12;
             }
             current_image = &img_v;
             return true;

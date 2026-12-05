@@ -3,4 +3,5 @@
 #include <stdint.h>
 
 static const uint32_t flash_slot_len[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+static const uint16_t flash_slot_sum[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 static const char *const flash_slot_name[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
