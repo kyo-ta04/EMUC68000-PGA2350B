@@ -61,7 +61,7 @@
 #define MEMADRS_MASK 0x3FFFFu
 
 #define DUMP_MAX    500
-#define MC68K_CLK   6000000u
+#define MC68K_CLK   1000000u  // Kyo bench setting: 1 MHz (Rev1.1 tree matches)
 #define CLK_BOOT_HZ 100000u
 
 // トリプルブート: ブートメニューの待ち時間。
@@ -308,6 +308,83 @@ static volatile bool __attribute__((section(".scratch_x"))) uart_rx_ready; // �
 static volatile bool __attribute__((section(".scratch_x"))) exit_flag = false;
 static volatile bool reset_off_requested = false;
 
+// --- 仮想紙テープ装置 (Step 1: PSRAM スロット 0-7 のみ) ---
+// レジスタ仕様と D1-D6 の決定は tape-step1-memo-2026-11-05.md が正本。
+// ACIA と同じくワードアドレス単位で見える:
+//   $80E100 DATA(R/W,UDS) / STATUS(R,LDS)
+//   $80E102 SLOT(W,UDS)   / CMD(W,LDS)
+//   $80E104 LEN0(R,UDS)   / LEN1(R,LDS)
+//   $80E106 LEN2(R,UDS)
+// 状態は静的変数のゼロ初期化がそのまま電源投入時の仕様
+// (選択スロット=0、全スロット RP=WP=0、エラー=0)。触るのは Core1 のみ。
+#define TAPE_BASE   0x80E100u
+#define TAPE_SLOTS  8u
+#define TAPE_SIZE   0x100000u   // 1 スロット = 1MB
+#define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
+
+static uint32_t tape_rp[TAPE_SLOTS];
+static uint32_t tape_wp[TAPE_SLOTS];
+static uint32_t tape_slot;
+static bool     tape_error;
+
+static inline uint8_t tape_status(void) {
+    uint8_t r = 0;
+    if (tape_rp[tape_slot] < tape_wp[tape_slot]) {
+        r |= 0x01u;  // bit0: データあり
+    }
+    if (tape_wp[tape_slot] < TAPE_SIZE) {
+        r |= 0x02u;  // bit1: 書き込み可
+    }
+    // bit2: FLASH スロット。Step 1 では常時 0
+    if (tape_error) {
+        r |= 0x08u;  // bit3: エラー
+    }
+    return r;
+}
+
+static inline uint8_t tape_read_data(void) {
+    if (tape_rp[tape_slot] >= tape_wp[tape_slot]) {
+        return 0;  // D1: EOF は $00 を返し、RP は進めない
+    }
+    uint8_t r = TAPE_PSRAM[tape_slot * TAPE_SIZE + tape_rp[tape_slot]];
+    tape_rp[tape_slot]++;
+    return r;
+}
+
+static inline void tape_write_data(uint8_t v) {
+    if (tape_wp[tape_slot] >= TAPE_SIZE) {
+        tape_error = true;  // D2: 満杯への書き込みは無視してエラー
+        return;
+    }
+    TAPE_PSRAM[tape_slot * TAPE_SIZE + tape_wp[tape_slot]] = v;
+    tape_wp[tape_slot]++;
+}
+
+static inline void tape_select(uint8_t v) {
+    tape_error = false;  // D4: まずクリア
+    if (v < TAPE_SLOTS) {
+        tape_slot = v;   // D6: 選択では巻き戻さない (RP/WP はスロットごとに保持)
+    } else {
+        tape_error = true;  // D3: 範囲外はエラーを立て、選択は変えない
+    }
+}
+
+static inline void tape_command(uint8_t v) {
+    tape_error = false;  // D4: まずクリア
+    if (v == 1u) {
+        tape_rp[tape_slot] = 0;  // 巻き戻し
+    } else if (v == 2u) {
+        tape_wp[tape_slot] = 0;  // 新規テープ
+        tape_rp[tape_slot] = 0;
+    }
+    // D5: 未定義 CMD は無視
+}
+
+static inline uint8_t tape_len_byte(uint32_t part) {  // part = 0,1,2
+    return (uint8_t)(tape_wp[tape_slot] >> (8u * part));
+}
+
+
 
 void __time_critical_func(bus_emu(void)) {
     uart_tx_data = 0;      // 送信データ初期化
@@ -334,7 +411,49 @@ void __time_critical_func(bus_emu(void)) {
                 // uint16_t ad = (uint16_t)adrs; // 64KBメモリー領域は下位16bitでミラー
                 uint32_t ad = (adrs & MEMADRS_MASK); // 256KBメモリー領域は下位18bitでミラー
                 uint32_t data = low & DATA_MASK;
-                if (adrs != ACIA_BASE) {  // I/O は全アドレスで判定
+                if (adrs >= TAPE_BASE && adrs <= TAPE_BASE + 6u) {  // TAPE アクセス
+                    uint32_t reg = adrs - TAPE_BASE;  // 0,2,4,6 (ワードアドレス単位)
+                    if (rw) {           //  READ TAPE
+                        if (uds == 0) {
+                            uint8_t r = 0;  // SLOT/CMD は書き込み専用、読みは 0
+                            if (reg == 0u) {
+                                r = tape_read_data();
+                            } else if (reg == 4u) {
+                                r = tape_len_byte(0);
+                            } else if (reg == 6u) {
+                                r = tape_len_byte(2);
+                            }
+                            data = (data & 0x00FFu) | ((uint32_t)r << 8);
+                        }
+                        if (lds == 0) {
+                            uint8_t r = 0;
+                            if (reg == 0u) {
+                                r = tape_status();
+                            } else if (reg == 4u) {
+                                r = tape_len_byte(1);
+                            }
+                            data = (data & 0xFF00u) | r;
+                        }
+                        data_bus_set_output(uds, lds, data);
+                        low = (low & ~DATA_MASK) | data;
+                    } else {            //  WRITE TAPE
+                        if (uds == 0) {
+                            uint8_t v = (uint8_t)(data >> 8);
+                            if (reg == 0u) {
+                                tape_write_data(v);
+                            } else if (reg == 2u) {
+                                tape_select(v);
+                            }
+                            // STATUS/LEN は読み取り専用。書き込みは無視
+                        }
+                        if (lds == 0) {
+                            uint8_t v = (uint8_t)(data & 0xFFu);
+                            if (reg == 2u) {
+                                tape_command(v);
+                            }
+                        }
+                    }
+                } else if (adrs != ACIA_BASE) {  // I/O は全アドレスで判定
                 // if (ad != ACIA_BASE) {  // I/O 16bit アドレスで判定
                     if (rw) {           //  READ メモリー
                         if (uds == 0) {
@@ -454,7 +573,8 @@ void uart_task(void) {
 
 
 static void reset_off(void) {
-    printf("RESET-OFF\n\n");
+    printf("RESET-OFF\n");
+    printf("MC68K_CLK = %.3fkHz..\n", MC68K_CLK / 1000.0);
     clk_set_hz(MC68K_CLK);
     sleep_ms(1);
     gpio_put(PIN_RESET, 1);
@@ -514,7 +634,7 @@ static char boot_menu_select(void) {
 int main(void) {
     vreg_set_voltage(VREG_VOLTAGE_1_30);
     sleep_ms(10);
-    set_sys_clock_khz(300000, true);
+    set_sys_clock_khz(150000, true);  // (a) PSRAM QMI timing: auto-init assumes boot clk_sys; keep 150 MHz (Step 1 proven)
 
     stdio_init_all();
 
@@ -539,6 +659,7 @@ int main(void) {
 
     printf("EMUC68000-PGA2350B Rev1.0\n");
     printf("ACIAD: %06X, ACIAC: %06X\n", ACIAD, ACIAC);
+    printf("TAPED: %06X, TAPE: %u slots x %u Byte (PSRAM)\n", TAPE_BASE, TAPE_SLOTS, TAPE_SIZE);
     printf("MEMORY: %d Byte\n", MEMORY_SIZE);
     printf("Start..\n");
     char boot_sel = boot_menu_select();
@@ -562,10 +683,9 @@ int main(void) {
         load_to_memory(test_image, test_len, 0x0000);
     }
 
-    printf("MC68K_CLK = %.3fkHz..\n", MC68K_CLK / 1000.0);
     printf("RESET-ON\n");
     sleep_ms(1);
-    printf("ROMエミュレータ起動 - Core1\n");
+    printf("ROM/RAM/IO emulator startup - Core1\n");
     multicore_launch_core1(bus_emu);
     sleep_ms(1);
     if (add_alarm_in_ms(2000, reset_off_alarm_callback, NULL, false) < 0) {
