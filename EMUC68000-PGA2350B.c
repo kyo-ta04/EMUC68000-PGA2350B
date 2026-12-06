@@ -67,7 +67,8 @@
 
 #define DUMP_MAX    500
 // #define MC68K_CLK   1000000u  // Kyo bench setting: 1 MHz (Rev1.1 tree matches)
-#define MC68K_CLK   4000000u  // Kyo bench setting: 5 MHz (Rev1.1 tree matches)
+// #define MC68K_CLK   5000000u  // 5 MHz: tape DATA reads miss on shell firmware
+#define MC68K_CLK   4000000u  // operating clock 4 MHz (Kyo decision 2026-12-05)
 #define CLK_BOOT_HZ 100000u
 
 // イメージ選択はシェルの E/M/R/V コマンド (R2.6b、純プロンプト制)。
@@ -336,7 +337,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "shell-2026-12-05-3"
+#define FW_REV "r27-2026-12-06"
 #define TAPE_SIZE   0x100000u   // 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -912,7 +913,7 @@ static void images_init(void) {
     const uint8_t *e = selected_test(&len, &name);
     img_e = (image_t){ e, len, name, 'E', 0, NULL };
     img_m = (image_t){ MSBASIC68K_C, (size_t)msbasic68k_c_size, "MS-BASIC 68K", 'M', 0, NULL };
-    img_r = (image_t){ msbasic68k_rd_c, (size_t)msbasic68k_rd_c_size, "MS-BASIC 68K R2.6b", 'R', (long)msbasic68k_rd_c_sum, msbasic68k_rd_c_rev };
+    img_r = (image_t){ msbasic68k_rd_c, (size_t)msbasic68k_rd_c_size, "MS-BASIC 68K R2.7", 'R', (long)msbasic68k_rd_c_sum, msbasic68k_rd_c_rev };
     img_v = (image_t){ msbasic68k_rvm, (size_t)msbasic68k_rvm_size, "MS-BASIC 68K RVM", 'V', (long)msbasic68k_rvm_sum, msbasic68k_rvm_rev };
     img_pc = (image_t){ NULL, 0, "PC IMAGE", 0, 0, NULL };
     current_image = &img_e;
@@ -1202,7 +1203,7 @@ static void print_help(void) {
     printf("NAME spec      name a slot (name / n:name)\n");
     printf("KILL spec      empty a PSRAM slot and clear its name\n");
     printf("n:             select current slot (bare n works too)\n");
-    printf("E M R V        run EhBASIC / MS-BASIC / R2.6b / RVM\n");
+    printf("E M R V        run EhBASIC / MS-BASIC / R2.7 / RVM\n");
     printf("G              re-run current image (tape preserved)\n");
     printf("S              status    Q  park    HELP  this list\n");
 }

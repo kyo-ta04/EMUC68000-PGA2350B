@@ -1,5 +1,47 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-06 R2.7 — WHILE/WEND/EXIT＋旗艦書き直し
+
+R2.7 Batch A1–A3 の一括反映。インタプリタに
+WHILE/WEND/EXIT FOR/EXIT WHILE を追加、クランチャを
+丸読み化（詰め書き廃止）、ROL/ROR 32bit 廃止、
+ラベル上限 512＋ハッシュ化、SCANLP の EXIT
+オペランド修正、WHILE フレームの GOSUB スコープ
+局所化。VM に POPFOR（opcode 66）追加、ROL/ROR の
+CALLFN 廃止。旗艦 ASM.BAS / BCOMP.BAS はラベル＋
+WHILE で書き直し済み（sim 検証完了）。
+ファーム本体の変更は表示名・FW_REV・クロックのみ。
+
+- FW_REV `r27-2026-12-06`
+- [R] **27,012 バイト、sum 62810**、rev `R2.7 2026-12-06`
+- [V] **30,950 バイト、sum 33151**、rev `R2.7 2026-12-06`
+- slot7 ユニット: 321 バイト、sum A63D（不変）
+- MC68K_CLK を 5 MHz → **4 MHz** に変更（運用決定
+  2026-12-05 への追随。5 MHz はシェル版でテープ
+  DATA 読みが取りこぼすため）
+- 検証: full tier 12 ゲート ALL PASS（suite 683/683、
+  boss-compile 89,524,800,000 ユニット一致、
+  interp-boss 111,344,200,000、rvm-boss
+  38,240,200,000。数値は gate-logs で確認）。
+  生成物は再抽出バイト一致＋ホスト gcc で
+  _size/_sum/_rev 照合済み。実機確認はこれから
+  （手順書 `firmware-r27-bench-procedure-2026-12-06.md`）。
+
+起動後にこう見えるはず（照合用）:
+
+```
+EMUC68000-PGA2350B Rev1.0
+FW: r27-2026-12-06
+...
+IMAGES:
+[M] MS-BASIC 68K: <M のバイト数> bytes
+[R] MS-BASIC 68K R2.7: 27012 bytes, sum 62810, rev R2.7 2026-12-06
+[V] MS-BASIC 68K RVM: 30950 bytes, sum 33151, rev R2.7 2026-12-06
+    slot7 unit: 321 bytes, sum A63D
+[E] <E の名前>: <E のバイト数> bytes
+MC68K_CLK = 4000.000kHz..
+```
+
 ## 更新 2026-12-06 R2.6b-vmfileio — コンパイラ側ファイル系
 
 VM にファイル系を追加 (OPEN/CLOSE/PRINT#/LINE INPUT#/
