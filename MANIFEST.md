@@ -1,5 +1,70 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-08 R2.8 Step2 — シェル DOS寄せ本体（FW r28-2026-12-08b）
+
+シェル全面改修（設計メモ §1-§3、§13-3）。A:=PSRAM
+（スロット0-7）、B:=FLASH 目録。プロンプトは `A> `/`B> `
+（`PROMPT SLOT` のベンチ顔では現行 `<slot>> `）。純粋部品
+`shell_core.h`（名前/filespec/解決/検索検証/DIR書式/
+uuencode・uudecode/DUMP行/行編集）を Core0 シェルが駆動
+する形で実装。bus_emu 本体とテープ6ワード、LOAD
+プロトコル、Ctrl-\ / SYSTEM 帰還は不変。
+
+動詞: `DIR [spec] [/P] [/W]`、`TYPE file [/P]`、
+`COPY src [dst]`、`MOVE src dst`、`DEL file [/Y]`
+（別名 `KILL`）、`REN old new`、`NAME spec`（旧形互換）、
+`LOAD [spec]`（別名 `L`、`$0` はイメージ受信）、
+`PUNCH file`、`DUMP file [/start[,len]]`、`CLS`、`VER`、
+`CHKDSK`、`PATH [A:;B:]`、`DRIVE`、`VERIFY [ON|OFF]`、
+`ATTRIB [+R|-R] file`、`PROMPT [SLOT|DOS]`、
+`RUN file [tail]`、`BASIC [tail]`、`HELP`、`S`、`G`、`Q`、
+`E`/`M`/`R`/`V`、ドライブ切替 `A:`/`B:`、スロット選択
+`n`。動詞不一致時は裸ファイル名起動（PATH 順に
+`.COM`→`.UNT`→実在ファイル、検証失敗は次候補へ行かず
+エラー、`.BAS` のみは COMPILE 案内）。
+
+書式・文言: DIR は節ヘッダ＋`%-17s%7lu %04X` 行＋末尾
+件数（A: は空き数、B: 改変時は `(modified)`）。空
+スロット非表示、無名・長さ>0 は `SLOTn` 表示。成功行は
+`1 file(s) copied` 等。エラーは DOS 語彙で統一
+（Bad command or file name / File not found /
+Invalid switch / Access denied / Disk full / Invalid file name /
+Duplicate file name or file not found /
+File cannot be copied onto itself /
+Invalid drive specification /
+Program too big to fit in memory）。DEL は既定で
+`Delete <name> (Y/N)? ` 確認（`/Y` で抑止）。B: の
+揮発編集は `ATTRIB -R` 解禁時のみ（改名はオーバーレイ、
+DEL は非表示化、再起動で目録に戻る）。行編集は
+←→/Home/End/Delete＋履歴（↑↓）。S は IMAGE 行・
+現在ドライブ/スロット行・非既定時のみ SETTINGS 1行・
+ベンチ顔カタログ・クロック行。
+
+既知の制限（後段 Step で解消）:
+
+- ワイルドカード `*`/`?` 未対応（Step7。現状は
+  Invalid file name）。
+- `COMPILE`/`BUILD` 未実装（Step3。現状は
+  Bad command or file name、HELP にも未掲載）。
+- テール/AUTO のバス配線（$80E10C-F）は Step3。
+  本 Step は内部変数の定義と起動時設定のみで、
+  RUN/裸名 UNT 起動も現状は RVM 手動形（READY.→RUN）
+  で動く。
+- DIR `/P` の `-- More --` は23行停止だが、現行
+  件数（A: 最大8件、B: 10件）では1画面に収まり
+  停止しない（機構は TYPE `/P` と共通で検証済み）。
+
+検証: Pico スタブで `-fsyntax-only -Wall -Wextra`
+警告なし（実 shell_core.h 使用）。実ソース抽出
+ハーネス（`firmware-cmdmode/hosttest/
+test_shell_integration.c`、shell_loop 駆動・printf
+捕捉・PSRAM ホスト差し替え）138件全合格
+（DIR/COPY/MOVE/DEL確認/REN/NAME/LOAD往復/
+PUNCH/DUMP/CHKDSK/PATH/ATTRIB/裸名起動/
+RUN テール/行編集履歴/Ctrl-C 中断等）。
+Pico 実ビルドと実機確認は §8 手順で実施予定
+（VM に SDK なし）。
+
 ## 更新 2026-12-08 R2.8 Step1 — B:目録化＋COMヘッダ（FW r28-2026-12-08a）
 
 FLASH スロット8-15 の固定×8方式を廃止し、B: 目録（上限32件、
