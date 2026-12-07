@@ -1,5 +1,42 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-07 バグ出し＋DOS寄せ — 型付き DATA / ON / DEF FN / SGN / AUTO・EDIT・DELETE
+
+R2.7 ステージクローズ前のバグ出しバッチ。差分テスト
+3 バッチ（d01–d55）で黙殺誤コンパイルを洗い出して
+修正し、コンパイル方言と編集コマンドを DOS-BASIC に
+寄せた（エラー文フルワード化は棚、シェル DOS 寄せは
+次回）。
+
+1. バグ修正: READY での迷子 BREAK（CURLIN 未初期化で
+   `BREAK IN <直前の行>` と出ていた）、指数リテラル
+   `1E10` の BCOMP.BAS 黙殺誤コンパイル、READ 配列
+   要素の黙殺誤コンパイル、SGN 欠落（配列参照化）、
+   ON 範囲外のエラー種別（?FC→?IQ）、文字列 DATA
+   項目の数値 READ の緩さ（`12X`→?SN）。
+2. コンパイル方言: 型付き DATA プール（数値/文字列/
+   空項目、型変換、配列要素 READ、RESTORE）、
+   ON GOTO/GOSUB、DEF FN（実行時登録。再定義と
+   未定義 ?UF も原典どおり）、SGN。
+3. インタプリタ: AUTO / EDIT / DELETE 追加（[R]
+   専用、[V] は ?SN）。BCOMP のエラーに行番号、
+   32 行ごとの進捗表示。
+4. 検証: 13 ゲート全 PASS（スイート 724/724、BCOMP
+   テスト 44/44、boss-compile 91,787,800,000、
+   interp-boss / rvm-boss 同値、slot5 ゴールデン不変）。
+
+- FW_REV `r27-2026-12-07c`
+- [R] **28,000 バイト、sum 50791**、rev `R2.7 2026-12-07`
+- [V] **32,298 バイト、sum 59526**、rev `R2.7 2026-12-07`
+- slot7 ユニット: 321 バイト、sum A63D（不変）
+- BCOMP.UNT: 31,437 バイト、sum 1312。BCOMP.BAS
+  45,957 バイト、sum F3C3（bench-r27/ ペイロード
+  再生成済み）
+- 実機スモーク §7（READY CTRL-C、AUTO/EDIT/DELETE、
+  DATA/ON/FN/SGN コンパイル実行）を
+  firmware-r27-bench-procedure-2026-12-06.md に追加。
+  §4 中の期待値は約2時間57分に更新
+
 ## 更新 2026-12-07 VM INPUT 拡張 — コンパイル方言に INPUT / INPUT$ / ELSE
 
 実機スモーク §5 で SLOTCOPY.BAS がコンパイルできなかった
