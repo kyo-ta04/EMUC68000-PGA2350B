@@ -335,7 +335,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r27-2026-12-07"
+#define FW_REV "r27-2026-12-07b"
 #define TAPE_SIZE   0x100000u   // 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 

@@ -1,5 +1,42 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-07 VM INPUT 拡張 — コンパイル方言に INPUT / INPUT$ / ELSE
+
+実機スモーク §5 で SLOTCOPY.BAS がコンパイルできなかった
+（BCOMP ERROR: NOT ASSIGNMENT）ことへの対応。コンパイル
+方言にコンソール INPUT、INPUT$、ELSE が無かった。
+
+1. VM に INPUT（opcode 67）と INPUT$（CALLFN 31）を
+   追加。INPUT はインタプリタと同じ意味論（プロンプト
+   文字列リテラル、"?? " 継続、?REDO FROM START、
+   ?EXTRA IGNORED）。空行はプログラム終了（VM に
+   CONT が無い）。INPUT$ は件数 0–255、EOF で短縮。
+2. BCOMP.BAS / bcomp.py / bcomp-fileio3.bas に INPUT 文、
+   INPUT$、ELSE のコンパイル対応。ELSE は最近傍 IF
+   束縛で、仕様A の行末スキップを遅延パッチで再現。
+   SLOTCOPY.BAS がコンパイル可能になった
+   （ユニット 1623 バイト、両コンパイラでバイト一致）。
+3. 付随修正: 高位配置の ORG 巻き戻しでファイル系
+   ハンドラ末尾が無言上書きされていた事故を修正
+   （ORG $7800→$7C00、build.py に ORG 巻き戻し
+   ゲート追加）。BCOMP.BAS の DIM 上限を旗艦実測に
+   合わせて絞った（プログラム成長で文字列空間が
+   上限に達し boss-compile が ?OM になったため）。
+4. 検証: 13 ゲート全 PASS（bcomp 35/35、boss-compile
+   90,103,500,000 サイクル、rvm-boss 38,334,100,000、
+   slot5 ゴールデン不変）。t34 INPUT$ / t35 INPUT /
+   t36 ELSE を追加し、t35 はインタプリタ実行と
+   出力完全一致を確認。
+
+- FW_REV `r27-2026-12-07b`
+- [R] **27,320 バイト、sum 39455**、rev `R2.7 2026-12-07`（不変）
+- [V] **32,048 バイト、sum 3002**、rev `R2.7 2026-12-07`
+- slot7 ユニット: 321 バイト、sum A63D（不変）
+- BCOMP.UNT（機上コンパイル用ユニット）: 27,560 バイト、
+  sum F5B6。BCOMP.BAS 39,189 バイト、sum 30B0
+- 実機スモーク §6（コンパイル版 SLOTCOPY）を
+  firmware-r27-bench-procedure-2026-12-06.md に追加
+
 ## 更新 2026-12-07 R2.7 スモーク修正 — ELSE 文末チェック／LOAD 堅牢化／UART 受信復帰
 
 実機スモーク §4 の準備中に発見した4件の修正。
