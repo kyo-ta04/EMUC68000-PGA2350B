@@ -1,5 +1,48 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-08 R2.8 Step1 — B:目録化＋COMヘッダ（FW r28-2026-12-08a）
+
+FLASH スロット8-15 の固定×8方式を廃止し、B: 目録（上限32件、
+SLOT 値8以降＝目録番号）へ移行。E/M/R/V イメージは B: の
+COM ファイルとして収録され、起動時 IMAGES は COM 行の生成表示。
+ピン数字（ペイロード size/sum）は従来通りで §1 写真照合の
+数値は不変（行の名前が目録名になり M/E 行にも sum/rev が出る）。
+
+B: 目録（ファイル実バイト数＋全体sum／COMはペイロード size/sum 並記）:
+
+| ファイル | 種別 | ファイル長 | ファイルsum | ペイロード長 | ペイロードsum | rev |
+|---|---|---|---|---|---|---|
+| EHBASIC.COM | COM | 16400 | C637 | 16384 | B8C0 | EhBASIC 3.54 |
+| MSBASIC.COM | COM | 16614 | DC8B | 16598 | 1A49 | MS-BASIC 68K phase1 |
+| BASIC.COM | COM | 30138 | 40C2 | 30122 | DACF (56015) | R2.7 2026-12-07 |
+| RVM.COM | COM | 32754 | 7177 | 32738 | 8906 (35078) | R2.7 2026-12-07 |
+| ASCIIART.UNT | UNT | 321 | A63D | — | — | — |
+| BCOMP.BAS | BAS | 46363 | 9320 | — | — | — |
+| ASM.BAS | BAS | 42272 | 63F7 | — | — | — |
+| BCOMP.UNT | UNT | 31740 | A25D | — | — | — |
+| SLOTCOPY.BAS | BAS | 2293 | E0A6 | — | — | — |
+| SCOPY.BAS | BAS | 1832 | 7B5A | — | — | — |
+
+合計 220727 B。COM ヘッダ16バイト（`M68K`＋ペイロード長BE32＋
+ペイロードBSD sum BE16＋版1＋ロードアドレスBE32）。COM
+ペイロードは従来 .bin とバイト同一（生成時自己照合済み）。
+
+生成: `firmware-cmdmode/gen_redesign_images.py --rev "R2.7 2026-12-07"`
+が `flash_catalog.h/.c` を生成（ピン照合・再抽出バイト一致・
+UNT トレーラ検証付き）。PC側 COM 化は `firmware-cmdmode/mkcom.py`。
+EHBASIC.COM の入力マスターは `firmware-cmdmode/ehbasic.bin`
+（16384/B8C0、旧 ehbasic.c からの抽出。消すと再生成できない）。
+
+ファーム側: SLOT 8以降＝目録番号（表引き O(1)）、CMD4 は目録名を
+返す、NAMECMD 3/6 は目録帯で無効（name_stat=0xFF）。旧生成物
+（ehbasic.c、msbasic68k-*.c、asciiart_unit.*、flash_slots.h）は
+目録へ統合し削除。テープ6ワードと bus_emu デコード範囲は不変。
+
+検証: ホストテスト（`firmware-cmdmode/hosttest/run_hosttests.sh`、
+COM検証＋目録引き、117件）合格。Pico 実ビルドは VM に SDK が
+無いため未実施（Kyo ビルドで bus_emu 逆アセンブル命令数比較を
+併せて実施予定）。実機確認は R2.8 §8 手順で実施予定。
+
 ## 更新 2026-12-07 高位移動＋STRING$ — 容量確保と STRING$ 実装
 
 カーソル編集後の容量逼迫（rd-c 主部余裕 290 B、rvm

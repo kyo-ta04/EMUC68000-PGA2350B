@@ -25,12 +25,7 @@
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
 #include "tusb.h" // TinyUSB
-#include "ehbasic.h"  // EhBASIC program image
-#include "msbasic68k-c.h"  // MS-BASIC 68K program image, -c banner (triple boot, 'M')
-#include "msbasic68k-rd-c.h"  // MS-BASIC 68K R2.6b (redesign) image, -c banner (triple boot, 'R')
-#include "msbasic68k_rvm.h"  // MS-BASIC 68K R3 (rvm runtime) image (quad boot, 'V')
-#include "asciiart_unit.h"  // compiled ASCIIART unit (MBC1), stocked into tape slot 7 on 'V'
-#include "flash_slots.h"  // FLASH slot 8-15 metadata (generated)
+#include "flash_catalog.h"  // FLASH catalog (B: drive, generated): COM images + stocked files
 
 
 #define PIN_LDS   40u
@@ -171,6 +166,17 @@ static void load_to_memory(const uint8_t *data, size_t len, uint32_t offset) {
     memcpy(memory + offset, data, len);
 }
 
+// FLASH 目録を名前で引く (収録順に依存しない)。Core0 専用
+// (images_init / 表示 / 'V' の仕込み)。バス周期内では使わない。
+static const flash_cat_entry_t *cat_find(const char *name) {
+    for (uint32_t i = 0; i < FLASH_CATALOG_COUNT; i++) {
+        if (flash_catalog[i].name && strcmp(flash_catalog[i].name, name) == 0) {
+            return &flash_catalog[i];
+        }
+    }
+    return NULL;
+}
+
 static const uint8_t *selected_test(size_t *len, const char **name) {
     switch (TEST_SELECT) {
     case 1:
@@ -189,10 +195,22 @@ static const uint8_t *selected_test(size_t *len, const char **name) {
         *len = sizeof test4;
         *name = "test4";
         return test4;
-    case 5:
-        *len = ehbasic_size;
-        *name = "EhBASIC";
-        return EhBASIC;
+    case 5: {
+        // E イメージは目録 EHBASIC.COM 行のペイロード (COM ヘッダ16B の後)。
+        const flash_cat_entry_t *e = cat_find("EHBASIC.COM");
+        if (e && e->type == FC_TYPE_COM && e->data && e->len >= 16u) {
+            uint32_t plen = e->payload_len;
+            if (plen > e->len - 16u) {
+                plen = e->len - 16u;
+            }
+            *len = plen;
+            *name = e->name;
+            return e->data + 16;
+        }
+        *len = 0;
+        *name = "EHBASIC.COM";
+        return NULL;
+    }
     default:
         *len = sizeof test3;
         *name = "test3";
@@ -313,7 +331,7 @@ static volatile bool __attribute__((section(".scratch_x"))) exit_flag = false;
 static volatile bool reset_off_requested = false;
 static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
-// --- 仮想紙テープ装置 (PSRAM 0-7 + FLASH 8-15、R2.6b で均一化) ---
+// --- 仮想紙テープ装置 (PSRAM 0-7 + FLASH 目録 8 以降、R2.6b で均一化) ---
 // レジスタ仕様と D1-D6 の決定は tape-step1-memo-2026-11-05.md が正本。
 // ACIA と同じくワードアドレス単位で見える:
 //   $80E100 DATA(R/W,UDS) / STATUS(R,LDS)
@@ -322,25 +340,28 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 //   $80E106 LEN2(R,UDS)   / NAMEDAT(R/W,LDS)
 //   $80E108 NAMECMD(W,UDS)/ NAMESTAT(R,UDS) / SUMLO(R,LDS)
 //   $80E10A SUMHI(R,UDS)  / SYSCTL(W,LDS)
-// スロット 8-15 は FLASH 後半 8MB (XIP +8MB から 1MB x 8) の
-// リードオンリー。長さと名前は焼き込みメタデータ (flash_slots.h)。
-// 名前表はファーム所有 (シェルと名前チャンネルの両方が触るが、
+// スロット 8 以降は FLASH 目録 (B: ドライブ、flash_catalog.h 生成物)
+// への写像でリードオンリー。SLOT 値 8+i が目録 i 番目を指し、DATA 読み
+// は目録ポインタの表引き1回で O(1) を保つ (バス周期内で sum 計算や
+// 走査はしない)。長さ・sum・名前は images_init が目録から SRAM 側へ
+// 写す。名前表はファーム所有 (シェルと名前チャンネルの両方が触るが、
 // シェル動作中は 68K 停止、68K 実行中はシェル不在で競合しない)。
 // 状態は静的変数のゼロ初期化がそのまま電源投入時の仕様
 // (選択スロット=0、全スロット RP=WP=0、エラー=0、名前なし)。
 #define TAPE_BASE   0x80E100u
-#define TAPE_SLOTS  16u
 #define TAPE_PSRAM_SLOTS 8u
-#define TAPE_FLASH  ((const uint8_t *)0x10800000u)  // XIP +8MB
+#define TAPE_SLOTS  (TAPE_PSRAM_SLOTS + FLASH_CATALOG_MAX)  // 配列容量 (8+32=40)
+// 選択可能なスロット数: PSRAM 0-7 と目録 8..8+FLASH_CATALOG_COUNT-1。
+#define TAPE_VALID_SLOTS (TAPE_PSRAM_SLOTS + FLASH_CATALOG_COUNT)
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r27-2026-12-07e"
-#define TAPE_SIZE   0x100000u   // 1 スロット = 1MB
+#define FW_REV "r28-2026-12-08a"
+#define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
 static uint32_t tape_rp[TAPE_SLOTS];
-static uint32_t tape_wp[TAPE_SLOTS];  // FLASH 帯では未使用
+static uint32_t tape_wp[TAPE_SLOTS];  // 目録帯では目録 len を保持 (images_init)
 static uint32_t tape_slot;
 static bool     tape_error;
 
@@ -363,15 +384,21 @@ static inline bool tape_is_flash(void) {
 }
 
 static inline uint32_t tape_length(void) {
-    // FLASH 帯も tape_wp に長さを入れてある (images_init)。
-    // バス周期内で XIP フラッシュを読まないため。
+    // 目録帯も tape_wp に目録 len を入れてある (images_init)。
+    // バス周期内で目録表を引かないため。
     return tape_wp[tape_slot];
 }
 
-// スロット内容へのポインタ (PSRAM は書き込み可、FLASH は XIP)。
+// スロット内容へのポインタ (PSRAM は書き込み可、目録帯は目録ポインタ)。
+// 目録範囲外は長さ0なので読まれないが、NULL を返さない。
 static inline const volatile uint8_t *tape_data_ptr(uint32_t slot) {
     if (slot >= TAPE_PSRAM_SLOTS) {
-        return TAPE_FLASH + (slot - TAPE_PSRAM_SLOTS) * TAPE_SIZE;
+        uint32_t idx = slot - TAPE_PSRAM_SLOTS;
+        if (idx < FLASH_CATALOG_COUNT) {
+            return flash_catalog[idx].data;
+        }
+        static const uint8_t zero_byte = 0;
+        return &zero_byte;
     }
     return TAPE_PSRAM + slot * TAPE_SIZE;
 }
@@ -403,7 +430,10 @@ static uint16_t slot_bsd_sum(uint32_t slot) {
 // 6 登録開始 (以降の NAMEDAT 書き込みが選択スロットの名前へ
 //    直接入り、大文字化もその場でやる)。
 // 照会 (名前 -> スロット) は BASIC 側が CMD 4 で全スロットを
-// 走査して行う。
+// 走査して行う。CMD 4 は目録帯でも目録名を返す (tape_name に
+// images_init が写してある)。CMD 3 (名前消去) と CMD 6 (登録開始)
+// は FLASH 目録帯ではガードし、NAMESTAT=$FF で何も変えない
+// (目録名は焼き込みで、SRAM 写しも書き換えさせない)。
 static void __time_critical_func(tape_name_command(uint8_t v)) {
     switch (v) {
     case 0:
@@ -419,6 +449,10 @@ static void __time_critical_func(tape_name_command(uint8_t v)) {
         name_stat = 0;
         break;
     case 3:
+        if (tape_is_flash()) {
+            name_stat = 0xFF;
+            break;
+        }
         tape_name[tape_slot][0] = '\0';
         tape_name_len[tape_slot] = 0;
         name_stat = 0;
@@ -433,6 +467,10 @@ static void __time_critical_func(tape_name_command(uint8_t v)) {
         name_stat = 0;
         break;
     case 6:
+        if (tape_is_flash()) {
+            name_stat = 0xFF;
+            break;
+        }
         tape_name[tape_slot][0] = '\0';
         tape_name_len[tape_slot] = 0;
         name_direct = true;
@@ -466,10 +504,12 @@ static inline uint8_t tape_read_data(void) {
     if (tape_rp[tape_slot] >= tape_wp[tape_slot]) {
         return 0;  // D1: EOF は $00 を返し、RP は進めない
     }
+    // 目録帯は表引き1回でデータポインタを得る。tape_slot は
+    // tape_select で目録範囲内に限られ、範囲外スロットは
+    // tape_wp=0 で上の EOF 判定に落ちる。
     uint8_t r = tape_slot < TAPE_PSRAM_SLOTS
         ? TAPE_PSRAM[tape_slot * TAPE_SIZE + tape_rp[tape_slot]]
-        : TAPE_FLASH[(tape_slot - TAPE_PSRAM_SLOTS) * TAPE_SIZE
-                     + tape_rp[tape_slot]];
+        : flash_catalog[tape_slot - TAPE_PSRAM_SLOTS].data[tape_rp[tape_slot]];
     tape_rp[tape_slot]++;
     return r;
 }
@@ -486,7 +526,8 @@ static inline void tape_write_data(uint8_t v) {
 
 static inline void tape_select(uint8_t v) {
     tape_error = false;  // D4: まずクリア
-    if (v < TAPE_SLOTS) {
+    // 有効範囲は PSRAM 0-7 と目録 8..8+FLASH_CATALOG_COUNT-1。
+    if (v < TAPE_VALID_SLOTS) {
         tape_slot = v;   // D6: 選択では巻き戻さない (RP/WP はスロットごとに保持)
     } else {
         tape_error = true;  // D3: 範囲外はエラーを立て、選択は変えない
@@ -603,11 +644,14 @@ void __time_critical_func(bus_emu(void)) {
                             if (reg == 2u) {
                                 tape_command(v);
                             } else if (reg == 6u) {
-                                // NAMEDAT: 名前へ追加 (大文字化込み)
+                                // NAMEDAT: 名前へ追加 (大文字化込み)。
+                                // 目録帯では直接登録を塞ぐ (CMD6 ガードの
+                                // 迂回防止: PSRAM で開始した登録がスロット
+                                // 切替で目録名へ漏れない)。
                                 if (v >= 'a' && v <= 'z') {
                                     v = (uint8_t)(v - 'a' + 'A');
                                 }
-                                if (name_direct) {
+                                if (name_direct && !tape_is_flash()) {
                                     uint32_t n = tape_name_len[tape_slot];
                                     if (n < NAME_MAX) {
                                         tape_name[tape_slot][n] = (char)v;
@@ -899,22 +943,48 @@ static image_t img_m, img_r, img_v, img_e, img_pc;
 static const image_t *current_image;
 static int cur_slot = 0;  // 選択スロット (プロンプト表示)
 
+// 目録 COM 行から起動イメージを構成する。ペイロードは COM ヘッダ
+// 16 バイトの後ろ (data+16)、長さと sum はペイロード分 (ピン数字は
+// 従来の .bin と同一)。名前は目録名 (例 "BASIC.COM")。行が無い、
+// または COM でない場合は空イメージにして起動を止めない。
+static image_t cat_com_image(const char *name, char key) {
+    const flash_cat_entry_t *e = cat_find(name);
+    if (e && e->type == FC_TYPE_COM && e->data && e->len >= 16u) {
+        uint32_t plen = e->payload_len;
+        if (plen > e->len - 16u) {
+            plen = e->len - 16u;
+        }
+        const char *rev = (e->rev && e->rev[0]) ? e->rev : NULL;
+        return (image_t){ e->data + 16, (size_t)plen, e->name, key,
+                          (long)e->payload_sum, rev };
+    }
+    return (image_t){ NULL, 0, name, key, 0, NULL };
+}
+
 static void images_init(void) {
-    size_t len = 0;
-    const char *name = "";
-    const uint8_t *e = selected_test(&len, &name);
-    img_e = (image_t){ e, len, name, 'E', 0, NULL };
-    img_m = (image_t){ MSBASIC68K_C, (size_t)msbasic68k_c_size, "MS-BASIC 68K", 'M', 0, NULL };
-    img_r = (image_t){ msbasic68k_rd_c, (size_t)msbasic68k_rd_c_size, "MS-BASIC 68K R2.7", 'R', (long)msbasic68k_rd_c_sum, msbasic68k_rd_c_rev };
-    img_v = (image_t){ msbasic68k_rvm, (size_t)msbasic68k_rvm_size, "MS-BASIC 68K RVM", 'V', (long)msbasic68k_rvm_sum, msbasic68k_rvm_rev };
+    if (TEST_SELECT == 5) {
+        img_e = cat_com_image("EHBASIC.COM", 'E');
+    } else {
+        // TEST_SELECT 1-4 は test 配列経路を残す。
+        size_t len = 0;
+        const char *name = "";
+        const uint8_t *e = selected_test(&len, &name);
+        img_e = (image_t){ e, len, name, 'E', 0, NULL };
+    }
+    img_m = cat_com_image("MSBASIC.COM", 'M');
+    img_r = cat_com_image("BASIC.COM", 'R');
+    img_v = cat_com_image("RVM.COM", 'V');
     img_pc = (image_t){ NULL, 0, "PC IMAGE", 0, 0, NULL };
     current_image = &img_e;
-    for (uint32_t i = 0; i < TAPE_PSRAM_SLOTS; i++) {
+    // 目録全件をテープ写像へ写す: SLOT 8+i の長さ・sum・名前。
+    // CMD4 名前読みと LEN/SUM 読みはこの SRAM 写しが答える。
+    for (uint32_t i = 0; i < FLASH_CATALOG_COUNT; i++) {
         uint32_t slot = TAPE_PSRAM_SLOTS + i;
-        tape_wp[slot] = flash_slot_len[i];  // 長さは SRAM 側に持つ
-        slot_sum[slot] = flash_slot_sum[i];
-        if (flash_slot_name[i]) {
-            strncpy(tape_name[slot], flash_slot_name[i], NAME_MAX);
+        tape_rp[slot] = 0;
+        tape_wp[slot] = flash_catalog[i].len;  // 長さは SRAM 側に持つ
+        slot_sum[slot] = flash_catalog[i].sum;
+        if (flash_catalog[i].name) {
+            strncpy(tape_name[slot], flash_catalog[i].name, NAME_MAX);
             tape_name[slot][NAME_MAX] = '\0';
             tape_name_len[slot] = (uint32_t)strlen(tape_name[slot]);
         }
@@ -1020,14 +1090,14 @@ static bool parse_filespec(const char *s, int *slot_out, char *name_out) {
         p++;
     }
     if (nd > 0 && *p == '\0') {  // "n"
-        if (nd > 2 || val >= (int)TAPE_SLOTS) {
+        if (nd > 2 || val >= (int)TAPE_VALID_SLOTS) {
             return false;
         }
         *slot_out = val;
         return true;
     }
     if (nd > 0 && *p == ':') {  // "n:name"
-        if (nd > 2 || val >= (int)TAPE_SLOTS) {
+        if (nd > 2 || val >= (int)TAPE_VALID_SLOTS) {
             return false;
         }
         *slot_out = val;
@@ -1037,7 +1107,7 @@ static bool parse_filespec(const char *s, int *slot_out, char *name_out) {
 }
 
 static int lookup_name(const char *name) {
-    for (uint32_t i = 0; i < TAPE_SLOTS; i++) {
+    for (uint32_t i = 0; i < TAPE_VALID_SLOTS; i++) {
         if (tape_name[i][0] && strcmp(tape_name[i], name) == 0) {
             return (int)i;
         }
@@ -1157,14 +1227,19 @@ static void print_image_list(void) {
     printf("[M] "); print_image_id(&img_m); printf("\n");
     printf("[R] "); print_image_id(&img_r); printf("\n");
     printf("[V] "); print_image_id(&img_v); printf("\n");
-    printf("    slot7 unit: %d bytes, sum %04X\n",
-           asciiart_unit_size, (unsigned)asciiart_unit_sum);
+    {
+        // slot7 unit 行は目録 ASCIIART.UNT 行の len/sum (書式維持)。
+        const flash_cat_entry_t *u = cat_find("ASCIIART.UNT");
+        printf("    slot7 unit: %d bytes, sum %04X\n",
+               u ? (int)u->len : 0, u ? (unsigned)u->sum : 0u);
+    }
     printf("[E] "); print_image_id(&img_e); printf("\n");
 }
 
-// DIR のカタログ本体。BASIC の FILES と同じ書式。
+// DIR のカタログ本体。BASIC の FILES と同じ書式。目録範囲外の
+// スロット行は出さない (書式の DOS 化は Step2)。
 static void print_catalog(void) {
-    for (uint32_t i = 0; i < TAPE_SLOTS; i++) {
+    for (uint32_t i = 0; i < TAPE_VALID_SLOTS; i++) {
         uint32_t len = slot_length(i);
         printf("%2lu %-17s%7lu %s", (unsigned long)i,
                tape_name[i][0] ? tape_name[i] : "-",
@@ -1333,15 +1408,19 @@ static bool shell_loop(void) {
             return true;
         } else if (strcmp(verb, "V") == 0) {
             if (tape_wp[7] == 0) {
-                // 空のときだけ ASCIIART を仕込む (ユーザの
+                // 空のときだけ目録 ASCIIART.UNT を仕込む (ユーザの
                 // ユニットは保持する)。
-                memcpy((void *)(TAPE_PSRAM + 7u * TAPE_SIZE),
-                       asciiart_unit, (size_t)asciiart_unit_size);
-                tape_rp[7] = 0;
-                tape_wp[7] = (uint32_t)asciiart_unit_size;
-                slot_sum[7] = slot_bsd_sum(7);
-                strcpy(tape_name[7], "ASCIIART.UNT");
-                tape_name_len[7] = 12;
+                const flash_cat_entry_t *u = cat_find("ASCIIART.UNT");
+                if (u && u->data) {
+                    memcpy((void *)(TAPE_PSRAM + 7u * TAPE_SIZE),
+                           u->data, (size_t)u->len);
+                    tape_rp[7] = 0;
+                    tape_wp[7] = u->len;
+                    slot_sum[7] = slot_bsd_sum(7);
+                    strncpy(tape_name[7], u->name, NAME_MAX);
+                    tape_name[7][NAME_MAX] = '\0';
+                    tape_name_len[7] = (uint32_t)strlen(tape_name[7]);
+                }
             }
             current_image = &img_v;
             return true;
@@ -1437,7 +1516,7 @@ int main(void) {
     printf("EMUC68000-PGA2350B Rev1.0\n");
     printf("FW: %s\n", FW_REV);
     printf("ACIAD: %06X, ACIAC: %06X\n", ACIAD, ACIAC);
-    printf("TAPED: %06X, TAPE: %u slots x %u Byte (PSRAM 0-7 + FLASH 8-15)\n", TAPE_BASE, TAPE_SLOTS, TAPE_SIZE);
+    printf("TAPED: %06X, TAPE: %u slots x %u Byte (PSRAM 0-7 + FLASH catalog %u files)\n", TAPE_BASE, TAPE_VALID_SLOTS, TAPE_SIZE, FLASH_CATALOG_COUNT);
     printf("MEMORY: %d Byte\n", MEMORY_SIZE);
     printf("Start..\n");
     printf("QMI M1_TIMING: %08X -> %08X (300 MHz rescale)\n",
