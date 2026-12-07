@@ -1,5 +1,50 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-08 R2.8 Step4 — RVM バッチ（AUTO 応答・STAT・UNIT 行）（FW r28-2026-12-08d）
+
+B案の RVM 側（設計メモ §8）。Step3 の AUTO 起動配線に
+RVM イメージが応答するようになり、RUN / COMPILE / BUILD
+の end-to-end が閉じる。ファーム側コード変更は
+FW_REV と目録再生成のみ（bus_emu・シェルは Step3 のまま）。
+
+- RVM.COM payload: 32738 bytes / sum 26523（679B）、
+  rev "R2.8 2026-12-08"。BASIC.COM payload は
+  30122 / 56015 で不変（rd-c バイト不変をビルド照合）。
+- 専用バナー: `### MS-BASIC 68K RVM ###` /
+  `COPYRIGHT 1977 BY MICROSOFT CO.` /
+  `BYTECODE RUNTIME` / ` 98304 BYTES FOR UNITS`
+  （BYTES FREE 行と計算コードは廃止）。手動 V は
+  バナー→`READY.`→RUN→`RVM UNIT <size>/<sum>`→実行→
+  `READY.`（SYSTEM でシェル帰還、[V] の SYSTEM 文を
+  実体化）。AUTO（RVMCTL bit0）はバナー・READY. なしで
+  即ロードし、終了時に RVMSTAT へ STAT
+  （0=正常 END、1=ロード失敗、2=異常停止）を書いて
+  SYSCTL 退出。VERBOSE（bit1、シェル /V）では AUTO
+  でもバナー＋ロード失敗理由文字（S/M/L/A/T）＋
+  `TAIL <len>:"..."` エコーを出す。
+- ロード失敗は両モードで `LOAD ERROR` を表示
+  （手動は READY. 復帰）。ユニットヘッダ検査
+  （オフセット範囲・DATA 偶数・nvars 上限）を追加。
+- STOP は専用 opcode 77 で異常停止（STAT 2）に集約
+  （BCOMP.BAS / bcomp.py とも対応。BCOMP の致命
+  エラー STOP が slot7 残留の BCOMP.UNT コピーで
+  COMPILE 成功と誤認される穴を塞いだ。旧ユニットの
+  STOP は END と同じ STAT 0 のまま）。opcode 表と
+  CALLFN 表に範囲ガード追加（範囲外は異常停止）。
+- 目録: BCOMP.BAS 46453 / FBE7、BCOMP.UNT
+  31760 / 5468（トレーラ 4F67）へ更新。目録総計
+  220837 bytes。
+
+検証: sim ゲート 13 件全 PASS（ディスクログ由来。
+suite 748/748、bcomp 44/44、boss-compile
+91,636,300,000 サイクル、rvm-boss 38,610,500,000
+サイクル）。Step4 対象プローブ全 PASS（AUTO
+STAT 0/1/2、理由文字 5 種＋ヘッダ異常 2 種、
+VERBOSE 一式、テール読み、手動回帰、COMPILE
+パイプライン成功・失敗、emu_strict でも全 PASS）。
+実機確認は §8 手順で（§1 写真照合は IMAGES の
+目録名表示と RVM payload sum 679B が新しい照合点）。
+
 ## 更新 2026-12-08 R2.8 Step3 — COMPILE/RUN/BUILD 自動実行＋bus_emu reg12/14（FW r28-2026-12-08c）
 
 B案のシェル側配線（設計メモ §6、§7、§13-1/5/6）。
