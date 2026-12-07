@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08c"
+#define FW_REV "r28-2026-12-08c2"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -651,14 +651,27 @@ void __time_critical_func(bus_emu(void)) {
                     } else {            //  WRITE TAPE
                         if (uds == 0) {
                             uint8_t v = (uint8_t)(data >> 8);
+                            // reg0 (DATA 書き) は毎バイトの熱経路
+                            // なので先頭の単独判定に置く。残りを
+                            // switch に分けることで、全体がジャンプ
+                            // テーブル化して reg0 が後段に回るのを
+                            // 防ぐ (Step3 初版で +3 命令だった分の回復)。
                             if (reg == 0u) {
                                 tape_write_data(v);
-                            } else if (reg == 2u) {
-                                tape_select(v);
-                            } else if (reg == 8u) {
-                                tape_name_command(v);  // NAMECMD
-                            } else if (reg == 14u) {
-                                aux_tail_reset();  // TAILLEN 書き = カーソルリセット
+                            } else {
+                                switch (reg) {
+                                case 2u:
+                                    tape_select(v);
+                                    break;
+                                case 8u:
+                                    tape_name_command(v);  // NAMECMD
+                                    break;
+                                case 14u:
+                                    aux_tail_reset();  // TAILLEN 書き = カーソルリセット
+                                    break;
+                                default:
+                                    break;
+                                }
                             }
                             // STATUS/LEN/RVMCTL は読み取り専用。書き込みは無視
                         }
@@ -699,7 +712,12 @@ void __time_critical_func(bus_emu(void)) {
                             // TAILDAT 書き込みは無視 (予約)
                         }
                     }
-                } else if (adrs != ACIA_BASE) {  // I/O は全アドレスで判定
+                } else if ((adrs - TAPE_BASE) !=
+                           (uint32_t)(ACIA_BASE - TAPE_BASE)) {
+                    // ACIA 判定もテープ差分で比較 (ACIA_BASE -
+                    // TAPE_BASE = -256)。差分は直上の判定で計算
+                    // 済みなので、定数ロードなしの1比較になる
+                    // (Step2 比で ACIA 経路 +1 命令だった分の回復)。
                 bus_memory:
                     if (rw) {           //  READ メモリー
                         if (uds == 0) {
