@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08c2"
+#define FW_REV "r28-2026-12-08c3"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -594,13 +594,20 @@ void __time_critical_func(bus_emu(void)) {
                 // 高速経路: bit23=0 はメモリー (I/O は $80E000 と
                 // $80E100 のみ)。通常アクセスの判定を 1 回に減らす
                 // (5 MHz 余裕確保の試行、2026-12-05)。
+                // I/O 窓内オフセット。ACIA 判定 (下) を即値比較
+                // 1回にするため、窓基準で差分を保持する
+                // (ACIA $E000 / TAPE $E100。Step2 比で ACIA 経路
+                // +1 命令だった定数ロードの回避)。
+                uint32_t io = adrs - 0x800000u;
                 if ((adrs & 0x800000u) == 0u) {
                     goto bus_memory;
-                } else if ((adrs - TAPE_BASE) <= 14u) {  // TAPE+aux アクセス
-                    // 符号なし差分比較1回で $80E100-$80E10E を判定
-                    // (TAPE_BASE 未満は差分が巨大値になり外れる。
-                    // ACIA $80E000 も同様に外れて次の判定へ進む)。
-                    uint32_t reg = adrs - TAPE_BASE;  // 0,2,4,6,8,10,12,14 (ワード単位)
+                } else if ((io - (TAPE_BASE - 0x800000u)) <= 14u) {
+                    // TAPE+aux アクセス。符号なし差分比較1回で
+                    // $80E100-$80E10E を判定 (TAPE_BASE 未満は
+                    // 差分が巨大値になり外れる。ACIA $80E000 も
+                    // 同様に外れて次の判定へ進む)。
+                    uint32_t reg = io - (TAPE_BASE - 0x800000u);
+                    // 0,2,4,6,8,10,12,14 (ワード単位)
                     if (rw) {           //  READ TAPE
                         if (uds == 0) {
                             uint8_t r = 0;  // SLOT/CMD は書き込み専用、読みは 0
@@ -712,12 +719,9 @@ void __time_critical_func(bus_emu(void)) {
                             // TAILDAT 書き込みは無視 (予約)
                         }
                     }
-                } else if ((adrs - TAPE_BASE) !=
-                           (uint32_t)(ACIA_BASE - TAPE_BASE)) {
-                    // ACIA 判定もテープ差分で比較 (ACIA_BASE -
-                    // TAPE_BASE = -256)。差分は直上の判定で計算
-                    // 済みなので、定数ロードなしの1比較になる
-                    // (Step2 比で ACIA 経路 +1 命令だった分の回復)。
+                } else if (io != (ACIA_BASE - 0x800000u)) {
+                    // ACIA 判定は窓内オフセット $E000 との即値
+                    // 比較1回 (定数ロードなし)。
                 bus_memory:
                     if (rw) {           //  READ メモリー
                         if (uds == 0) {
