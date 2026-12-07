@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08d"
+#define FW_REV "r28-2026-12-08e"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -388,6 +388,9 @@ static uint8_t name_stat;       // 直前コマンドの結果
 static uint16_t name_sum;       // CMD 5 の BSD sum
 static bool name_direct;        // NAMEDAT 書き込み先が選択スロットの名前
 static bool name_from_slot;     // NAMEDAT 読み出し元が選択スロットの名前
+// B: 非表示フラグ (シェル DEL が立てる)。CMD4 マスク (Step5) が
+// バス周期内で参照するため、シェル状態部ではなくここで定義する。
+static bool b_hidden[FLASH_CATALOG_MAX];
 
 static inline bool tape_is_flash(void) {
     return tape_slot >= TAPE_PSRAM_SLOTS;
@@ -441,7 +444,10 @@ static uint16_t slot_bsd_sum(uint32_t slot) {
 //    直接入り、大文字化もその場でやる)。
 // 照会 (名前 -> スロット) は BASIC 側が CMD 4 で全スロットを
 // 走査して行う。CMD 4 は目録帯でも目録名を返す (tape_name に
-// images_init が写してある)。CMD 3 (名前消去) と CMD 6 (登録開始)
+// images_init が写してある)。ただしシェルで非表示化した B:
+// ファイルは CMD 4 でも名前長0+空バッファ読みに落とす (Step5。
+// FILES/名前解決から消すため。数値指定の DATA 読みは不変)。
+// CMD 3 (名前消去) と CMD 6 (登録開始)
 // は FLASH 目録帯ではガードし、NAMESTAT=$FF で何も変えない
 // (目録名は焼き込みで、SRAM 写しも書き換えさせない)。
 static void __time_critical_func(tape_name_command(uint8_t v)) {
@@ -469,8 +475,20 @@ static void __time_critical_func(tape_name_command(uint8_t v)) {
         break;
     case 4:
         name_rp = 0;
-        name_from_slot = true;
-        name_stat = (uint8_t)tape_name_len[tape_slot];
+        if (tape_is_flash() &&
+            b_hidden[tape_slot - TAPE_PSRAM_SLOTS]) {
+            // 非表示 B: ファイルは CMD4 からも見せない (Step5):
+            // 名前長0とし、NAMEDAT 読みは空バッファ読みに落として
+            // 名前バイトを漏らさない (残存 name_buf も消す)。
+            // フラグ参照のみで O(1)。DATA 経路は不変。
+            name_from_slot = false;
+            name_len = 0;
+            name_buf[0] = '\0';
+            name_stat = 0;
+        } else {
+            name_from_slot = true;
+            name_stat = (uint8_t)tape_name_len[tape_slot];
+        }
         break;
     case 5:
         name_sum = slot_sum[tape_slot];
@@ -904,7 +922,7 @@ static bool bench_face = false;         // PROMPT SLOT (ベンチ顔)
 // B: 揮発オーバーレイ (再起動で目録に戻る)。b_ro 初期 true は
 // images_init が入れる (静的ゼロ初期化では false になるため)。
 static char b_ov_name[FLASH_CATALOG_MAX][SH_NAME_MAX + 1];
-static bool b_hidden[FLASH_CATALOG_MAX];
+// b_hidden は名前チャンネル部で定義 (CMD4 マスクがバス周期内で参照)。
 static bool b_ro[FLASH_CATALOG_MAX];
 // テール/AUTO 内部変数 (shell_tail/shell_tail_len/shell_tail_rp/
 // shell_auto/shell_verbose/shell_stat) は aux_regs.h へ移設
