@@ -9,7 +9,10 @@
  * candidates, formats DIR/DUMP output and edits command lines.
  * No globals, no I/O: output goes through caller emit callbacks.
  *
- * Design: redesign-r28-shell-design-2026-12-08.md sections 1-3.
+ * Design: redesign-r28-shell-design-2026-12-08.md sections 1-3
+ * and 6 (COMPILE/RUN/BUILD pipeline return judgement and the
+ * default compile destination name; the slot staging, AUTO
+ * launch and slot7 verification themselves live in the shell).
  * COM verification is delegated to com_verify.h; file type codes
  * are the FC_TYPE_* values from flash_catalog.h (kept in the row
  * for the caller's use; launch classification below keys on the
@@ -861,6 +864,150 @@ static inline int sh_bare_search(const sh_file_t *f, int n,
         }
     }
     return SH_ERR_BADCMD;
+}
+
+/* ------------------------------------------------------------------ */
+/* COMPILE / RUN / BUILD pipeline                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Pipeline states for the shell's AUTO executions (design
+ * section 6).  The shell owns the state variable: SH_PIPE_IDLE
+ * while no pipeline AUTO run is outstanding, SH_PIPE_COMPILE
+ * while BCOMP.UNT runs against the source staged in slot6,
+ * SH_PIPE_RUN while a UNIT runs under RUN (or the RUN half of
+ * BUILD).  COM sessions (manual E/M/R/V, bare .COM launches)
+ * never enter a pipeline state; their STAT is ignored.
+ */
+typedef enum {
+    SH_PIPE_IDLE = 0,
+    SH_PIPE_COMPILE = 1,
+    SH_PIPE_RUN = 2
+} sh_pipe_state_t;
+
+/*
+ * What the shell does when an AUTO run returns:
+ *   SH_PIPE_ACT_NONE       nothing (no pipeline run outstanding)
+ *   SH_PIPE_ACT_DONE_OK    pipeline finished successfully
+ *   SH_PIPE_ACT_DONE_FAIL  compile failed: print COMPILE FAILED,
+ *                          destination slot left untouched
+ *   SH_PIPE_ACT_LAUNCH_RUN compile succeeded under BUILD: do the
+ *                          DONE_OK handling (copy slot7 to the
+ *                          destination, print size/sum), then
+ *                          stage the UNIT and AUTO-run it with
+ *                          the state set to SH_PIPE_RUN
+ */
+typedef enum {
+    SH_PIPE_ACT_NONE = 0,
+    SH_PIPE_ACT_DONE_OK = 1,
+    SH_PIPE_ACT_DONE_FAIL = 2,
+    SH_PIPE_ACT_LAUNCH_RUN = 3
+} sh_pipe_action_t;
+
+/*
+ * Judge an AUTO return.  stat is the RVMSTAT value left by the
+ * run (0 normal END, 1 load failure, 2 abnormal stop; the shell
+ * presets 2 before launch).  verify_ok is the caller's slot7
+ * verdict after a compile run: sh_unt_verify(slot7) == 0 (MBC1
+ * + declared length + BSD trailer).  Compile verification runs
+ * always, independent of the VERIFY ON/OFF setting.  build is
+ * true when the COMPILE was issued as BUILD.
+ *
+ * COMPILE succeeds only on (stat == 0 && verify_ok):
+ *   - verify_ok alone is not enough.  When BCOMP fails to load
+ *     (stat 1) or stops abnormally before writing its output
+ *     (stat 2), slot7 still holds the staged BCOMP.UNT copy,
+ *     which is itself a valid UNIT and passes sh_unt_verify;
+ *     a verify-only judgement would report a false success and
+ *     copy the compiler over the destination.
+ *   - stat 0 alone is not enough either: a truncated or
+ *     corrupted output UNIT fails the trailer check.
+ *   - No sum comparison is made: recompiling BCOMP.BAS yields
+ *     a UNIT whose sum equals the previous one, and that is a
+ *     success.  This function therefore takes no sum at all.
+ * On success the caller copies slot7 to the destination and
+ * prints its size and sum; on failure it prints COMPILE FAILED
+ * and does not touch the destination.  BUILD chains into RUN
+ * only on success (SH_PIPE_ACT_LAUNCH_RUN); on failure RUN is
+ * not launched.
+ *
+ * RUN always ends DONE_OK: the program's stat is display-only
+ * (an abnormal stop was already reported on screen by the
+ * RVM), never a shell failure.  verify_ok and build are
+ * ignored for RUN.  IDLE returns NONE whatever the inputs, so
+ * a stray return outside a pipeline run does nothing.
+ */
+static inline sh_pipe_action_t sh_pipe_on_return(sh_pipe_state_t st,
+                                                  int stat,
+                                                  bool verify_ok,
+                                                  bool build)
+{
+    switch (st) {
+    case SH_PIPE_COMPILE:
+        if (stat == 0 && verify_ok)
+            return build ? SH_PIPE_ACT_LAUNCH_RUN
+                         : SH_PIPE_ACT_DONE_OK;
+        return SH_PIPE_ACT_DONE_FAIL;
+    case SH_PIPE_RUN:
+        return SH_PIPE_ACT_DONE_OK;
+    case SH_PIPE_IDLE:
+    default:
+        return SH_PIPE_ACT_NONE;
+    }
+}
+
+/*
+ * Whether to print the STAT line after an AUTO return: only
+ * under /V (VERBOSE).  This gates the STAT line alone; the
+ * COMPILE outcome display (destination size/sum on success,
+ * COMPILE FAILED on failure) is driven by the
+ * sh_pipe_on_return action and is always shown.
+ */
+static inline bool sh_pipe_show_stat(bool verbose)
+{
+    return verbose;
+}
+
+/*
+ * Derive the default COMPILE destination name from the source
+ * display name (a sh_display_name result, already normalized):
+ * the stem is the text before the last '.', or the whole name
+ * when there is no '.', truncated to SH_NAME_MAX - 4 (12)
+ * characters, with ".UNT" appended, so the result is at most
+ * SH_NAME_MAX (16) characters.  "FOO.BAS" -> "FOO.UNT",
+ * "FOO" -> "FOO.UNT", "A.B.C" -> "A.B.UNT".  The stem is
+ * copied verbatim; no case folding is done here.
+ *
+ * Returns false, with out set to "", when src_display is NULL
+ * or empty or the stem is empty (".BAS", ".").  out must have
+ * room for SH_NAME_MAX + 1 bytes; a NULL out returns false.
+ * The caller resolves the derived name with sh_resolve_write
+ * (an existing same-named file is overwritten, an unknown
+ * name takes the first empty slot).
+ */
+static inline bool sh_compile_dst_name(const char *src_display,
+                                       char *out)
+{
+    const char *dot;
+    size_t stem_len;
+    size_t keep;
+
+    if (out == NULL)
+        return false;
+    out[0] = '\0';
+    if (src_display == NULL || src_display[0] == '\0')
+        return false;
+    dot = strrchr(src_display, '.');
+    stem_len = dot != NULL ? (size_t)(dot - src_display)
+                           : strlen(src_display);
+    if (stem_len == 0)
+        return false;
+    keep = stem_len > (size_t)(SH_NAME_MAX - 4)
+               ? (size_t)(SH_NAME_MAX - 4)
+               : stem_len;
+    memcpy(out, src_display, keep);
+    memcpy(out + keep, ".UNT", 5);
+    return true;
 }
 
 /* ------------------------------------------------------------------ */

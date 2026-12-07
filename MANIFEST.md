@@ -1,5 +1,52 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-08 R2.8 Step3 — COMPILE/RUN/BUILD 自動実行＋bus_emu reg12/14（FW r28-2026-12-08c）
+
+B案のシェル側配線（設計メモ §6、§7、§13-1/5/6）。
+RVM イメージ側の AUTO 応答は Step4 で、現行 RVM では
+AUTO 起動しても RUN 待ちに入る（実機 end-to-end は
+Step4 完了まで閉じない）。
+
+- bus_emu: テープ範囲を `(adrs - TAPE_BASE) <= 14u`
+  の符号なし差分比較1回に変更し、reg12/14 を連鎖末尾に
+  追加。$80E10C RVMCTL（R bit0=AUTO、bit1=VERBOSE／
+  W無視）、$80E10D RVMSTAT（R STAT／W 0/1/2＝STAT
+  設定＋退出）、$80E10E TAILLEN（R 0-126／W カーソル
+  リセット）、$80E10F TAILDAT（R 次バイト）。実体と
+  アクセサは新規 `aux_regs.h`（テール/AUTO/STAT 変数を
+  移設）。既存経路の比較回数はソースレベルで不変〜減
+  （DATA/STATUS 連鎖位置不変、ACIA 経路不変、テープ
+  範囲判定 2→1）。実逆アセンブル命令数比較はビルド
+  環境で要確認（VM に SDK なし）。
+- `COMPILE src [dst] [/V]`: src→slot6、B:BCOMP.UNT→
+  slot7（スクラッチ正式化、保存・復元なし）、RVM を
+  AUTO 起動。帰還後に slot7 を検証（MBC1＋宣言長＋
+  BSDトレーラ常時）し、成功（STAT==0 かつ検証合格）
+  なら宛先へ写して `<dst> <size> <sum>` 表示、失敗は
+  `COMPILE FAILED`。dst 省略時は src 主名＋.UNT を A: へ。
+  STAT 1/2 では slot7 に BCOMP.UNT コピーが残り検証に
+  合格し得るため、成功条件は STAT==0 を併せて要求する
+  （自己コンパイルの sum 不変ケースは STAT0＋検証合格
+  で成功する）。
+- `RUN file.UNT [tail] [/V]` と裸名 UNT 起動は AUTO 経路
+  へ切替（slot7 コピー＋テール設定＋AUTO 起動）。`BUILD
+  src [tail] [/V]` は COMPILE＋RUN 連結（失敗時 RUN しない。
+  テールは RUN 段で設定、COMPILE 段は空）。帰還表示は
+  STAT 0 無言、/V 時のみ `STAT <n>` 1行（STAT 1/2 の
+  詳細は Step4 の VM 側表示）。手動 E/M/R/V と COM
+  セッションは STAT 無視のまま不変。HELP に COMPILE/
+  BUILD 行追加。
+- パイプライン状態機械と既定宛先名導出は shell_core.h
+  の純粋部品（sh_pipe_on_return、sh_compile_dst_name）。
+
+検証: ホストテスト全件 PASS（ok 1363行。test_aux_regs
+47件、test_shell_core 1006件、統合193件含む）。
+統合ハーネスは起動/帰還スタブ（slot7 への出力書込み＋
+aux_rvmstat_write）で STAT 0/1/2・検証合格/不合格・
+自己コンパイル型・dst 省略/指定/数値/B:拒否・/V 表示・
+BUILD 連結と失敗時非実行を検証。Pico 実ビルド・実機
+確認・逆アセンブル比較は未実施（§8 手順で実施予定）。
+
 ## 更新 2026-12-08 R2.8 Step2 — シェル DOS寄せ本体（FW r28-2026-12-08b）
 
 シェル全面改修（設計メモ §1-§3、§13-3）。A:=PSRAM

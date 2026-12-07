@@ -28,6 +28,7 @@
 #include "flash_catalog.h"  // FLASH catalog (B: drive, generated): COM images + stocked files
 #include "com_verify.h"     // .COM header verification (pure part, host-testable)
 #include "shell_core.h"     // R2.8 shell pure parts (names/filespecs/search/DIR/uudecode/line edit)
+#include "aux_regs.h"       // R2.8 aux register window $80E10C-F (RVMCTL/RVMSTAT/TAILLEN/TAILDAT)
 
 
 #define PIN_LDS   40u
@@ -342,6 +343,13 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 //   $80E106 LEN2(R,UDS)   / NAMEDAT(R/W,LDS)
 //   $80E108 NAMECMD(W,UDS)/ NAMESTAT(R,UDS) / SUMLO(R,LDS)
 //   $80E10A SUMHI(R,UDS)  / SYSCTL(W,LDS)
+//   $80E10C RVMCTL(R,UDS) / RVMSTAT(R/W,LDS)   (aux 窓、R2.8 Step3)
+//   $80E10E TAILLEN(R/W,UDS) / TAILDAT(R,LDS)  (aux 窓、R2.8 Step3)
+// aux 窓 ($80E10C-F) は RVM の AUTO/VERBOSE・終了 STAT・コマンド
+// テールの受け渡し口で、実体とアクセサは aux_regs.h (設計 §7)。
+// RVMCTL: bit0=AUTO bit1=VERBOSE (W 無視)。RVMSTAT: W 0/1/2 =
+// STAT 設定＋退出、他無視。TAILLEN: R 長さ0-126、W カーソル
+// リセット。TAILDAT: R 次バイト (末尾以降0)、W 無視。
 // スロット 8 以降は FLASH 目録 (B: ドライブ、flash_catalog.h 生成物)
 // への写像でリードオンリー。SLOT 値 8+i が目録 i 番目を指し、DATA 読み
 // は目録ポインタの表引き1回で O(1) を保つ (バス周期内で sum 計算や
@@ -358,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08b"
+#define FW_REV "r28-2026-12-08c"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -588,8 +596,11 @@ void __time_critical_func(bus_emu(void)) {
                 // (5 MHz 余裕確保の試行、2026-12-05)。
                 if ((adrs & 0x800000u) == 0u) {
                     goto bus_memory;
-                } else if (adrs >= TAPE_BASE && adrs <= TAPE_BASE + 10u) {  // TAPE アクセス
-                    uint32_t reg = adrs - TAPE_BASE;  // 0,2,4,6,8,10 (ワード単位)
+                } else if ((adrs - TAPE_BASE) <= 14u) {  // TAPE+aux アクセス
+                    // 符号なし差分比較1回で $80E100-$80E10E を判定
+                    // (TAPE_BASE 未満は差分が巨大値になり外れる。
+                    // ACIA $80E000 も同様に外れて次の判定へ進む)。
+                    uint32_t reg = adrs - TAPE_BASE;  // 0,2,4,6,8,10,12,14 (ワード単位)
                     if (rw) {           //  READ TAPE
                         if (uds == 0) {
                             uint8_t r = 0;  // SLOT/CMD は書き込み専用、読みは 0
@@ -603,6 +614,10 @@ void __time_critical_func(bus_emu(void)) {
                                 r = name_stat;  // NAMESTAT
                             } else if (reg == 10u) {
                                 r = (uint8_t)(name_sum >> 8);  // SUMHI
+                            } else if (reg == 12u) {
+                                r = aux_rvmctl_read();  // RVMCTL
+                            } else if (reg == 14u) {
+                                r = aux_taillen_read();  // TAILLEN
                             }
                             data = (data & 0x00FFu) | ((uint32_t)r << 8);
                         }
@@ -624,6 +639,10 @@ void __time_critical_func(bus_emu(void)) {
                                 }
                             } else if (reg == 8u) {
                                 r = (uint8_t)(name_sum & 0xFFu);  // SUMLO
+                            } else if (reg == 12u) {
+                                r = aux_rvmstat_read();  // RVMSTAT
+                            } else if (reg == 14u) {
+                                r = aux_taildat_read();  // TAILDAT
                             }
                             data = (data & 0xFF00u) | r;
                         }
@@ -638,8 +657,10 @@ void __time_critical_func(bus_emu(void)) {
                                 tape_select(v);
                             } else if (reg == 8u) {
                                 tape_name_command(v);  // NAMECMD
+                            } else if (reg == 14u) {
+                                aux_tail_reset();  // TAILLEN 書き = カーソルリセット
                             }
-                            // STATUS/LEN は読み取り専用。書き込みは無視
+                            // STATUS/LEN/RVMCTL は読み取り専用。書き込みは無視
                         }
                         if (lds == 0) {
                             uint8_t v = (uint8_t)(data & 0xFFu);
@@ -669,7 +690,13 @@ void __time_critical_func(bus_emu(void)) {
                                 if (v == 1u) {
                                     exit_flag = true;
                                 }
+                            } else if (reg == 12u) {
+                                // RVMSTAT: 0/1/2 = STAT 設定＋退出、他無視
+                                if (aux_rvmstat_write(v)) {
+                                    exit_flag = true;
+                                }
                             }
+                            // TAILDAT 書き込みは無視 (予約)
                         }
                     }
                 } else if (adrs != ACIA_BASE) {  // I/O は全アドレスで判定
@@ -837,14 +864,15 @@ static void dump_trace(void) {
 // プロンプトは "A> "/"B> " (PROMPT SLOT のベンチ顔では現行の
 // "<slot>> ")。動詞一式・裸ファイル名起動・行編集 (履歴付き) は
 // shell_core.h の純粋部品を駆動する形で Core0 に実装する。
-// COMPILE/BUILD とテール/AUTO のバス配線は Step3 (本 Step では
-// テール/AUTO 内部変数の定義と起動時設定のみ)。
-// 設計: redesign-r28-shell-design-2026-12-08.md §1-§3。
+// テール/AUTO のバス配線 (aux 窓 $80E10C-F) は Step3 で実施
+// (aux_regs.h + bus_emu の reg12/14)。COMPILE/BUILD パイプ
+// ラインは Step3 の残り。
+// 設計: redesign-r28-shell-design-2026-12-08.md §1-§3、§7。
 //
 // Core1 (bus_emu) は uart_task 脱出時に exit_flag で止まって
 // いるので、このループの間 tape statics と PSRAM へ Core0 から
-// 触ってよい (シェル動作中は 68K 停止、競合なし)。bus_emu 本体
-// とテープレジスタ処理 (tape_* 関数) は本 Step で不変。
+// 触ってよい (シェル動作中は 68K 停止、競合なし)。テープ
+// レジスタ処理 (tape_* 関数) は不変。
 
 // --- シェル状態 ---
 static int cur_drive = SH_DRIVE_A;      // 現在ドライブ (既定 A:)
@@ -856,12 +884,18 @@ static bool bench_face = false;         // PROMPT SLOT (ベンチ顔)
 static char b_ov_name[FLASH_CATALOG_MAX][SH_NAME_MAX + 1];
 static bool b_hidden[FLASH_CATALOG_MAX];
 static bool b_ro[FLASH_CATALOG_MAX];
-// テール/AUTO 内部変数 (バス配線は Step3。起動時に設定する)。
-static char shell_tail[127];
-static int shell_tail_len = 0;
-static bool shell_auto = false;
-static bool shell_verbose = false;
-static int shell_stat = 2;
+// テール/AUTO 内部変数 (shell_tail/shell_tail_len/shell_tail_rp/
+// shell_auto/shell_verbose/shell_stat) は aux_regs.h へ移設
+// (Step3)。起動時に set_tail_ex が設定し、bus_emu が aux 窓
+// ($80E10C-F) 経由で 68K へ見せる。
+// COMPILE/RUN/BUILD パイプライン状態 (Step3)。起動をまたいで
+// 保持し、shell_loop 入口の pipe_on_return が帰還を処理する。
+static sh_pipe_state_t pipe_state = SH_PIPE_IDLE;
+static bool pipe_build = false;         // BUILD の RUN 連結待ち
+static bool pipe_verbose = false;       // 起動時の /V (STAT 行表示)
+static int pipe_didx = -1;              // COMPILE 宛先スロット
+static char pipe_dst_name[SH_NAME_MAX + 1];
+static char pipe_tail_raw[80];          // BUILD の RUN 段テール (生)
 
 // コマンドごとのスナップショット (静的バッファ: Core0 スタック節約)。
 static sh_file_t shell_snap[TAPE_VALID_SLOTS];
@@ -1105,6 +1139,7 @@ static void set_tail_ex(const char *arg, bool is_auto, bool keep_auto) {
     }
     shell_tail[o] = '\0';
     shell_tail_len = (int)o;
+    shell_tail_rp = 0;
     if (!keep_auto) {
         shell_auto = is_auto;
     }
@@ -1451,6 +1486,10 @@ static bool launch_unt_file(const sh_file_t *f, const char *tail_arg) {
     a_set_name(7, reg ? f->name : "");
     current_image = &img_v;
     set_tail(tail_arg, true);
+    // AUTO 起動: 帰還時に /V なら STAT 行を出す (Step3)。
+    pipe_state = SH_PIPE_RUN;
+    pipe_build = false;
+    pipe_verbose = shell_verbose;
     return true;
 }
 
@@ -1707,7 +1746,9 @@ static void print_help(void) {
     printf("VERIFY [ON|OFF]       COM/UNT magic check\n");
     printf("ATTRIB [+R|-R] file   B: file attributes\n");
     printf("PROMPT [SLOT|DOS]     prompt style\n");
-    printf("RUN file [tail]       run COM/UNT file\n");
+    printf("RUN file [tail] [/V]  run COM/UNT file\n");
+    printf("COMPILE src [dst] [/V]  compile BAS to UNT\n");
+    printf("BUILD src [tail] [/V]   compile and run\n");
     printf("BASIC [tail]          run BASIC.COM\n");
     printf("E M R V               run EhBASIC / MS-BASIC / BASIC / RVM\n");
     printf("G                     re-run current image\n");
@@ -2626,12 +2667,229 @@ static bool verb_run(const char *arg) {
     return launch_classified(idx, kind, off, plen, tail);
 }
 
+// テール生文字列に /V トークンが含まれるか (BUILD の COMPILE 段
+// 表示判定用。テール自体は RUN 段で set_tail が解釈する)。
+static bool tail_has_verbose(const char *arg) {
+    char work[80];
+    char *tok[8];
+    strncpy(work, arg, sizeof work - 1);
+    work[sizeof work - 1] = '\0';
+    int ntok = split_tokens(work, tok, 8);
+    for (int i = 0; i < ntok && i < 8; i++) {
+        if (tok_is_switch(tok[i], 'V')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// AUTO 起動の帰還処理 (shell_loop 入口で1回だけ呼ばれる)。
+// true = BUILD の RUN 段を起動する (shell_loop が true を返す)。
+// STAT 0 は無言、STAT 1/2 の詳細表示は VM 側 (Step4) に任せ、
+// /V 時のみ "STAT <n>" を出す。COMPILE の成否は検証が正
+// (成功条件は STAT==0 かつトレーラ検証合格。STAT 1/2 では
+// slot7 に BCOMP.UNT コピーが残り検証に合格し得るため)。
+static bool pipe_on_return(void) {
+    int stat = shell_stat;
+    if (sh_pipe_show_stat(pipe_verbose)) {
+        printf("STAT %d\n", stat);
+    }
+    if (pipe_state == SH_PIPE_RUN) {
+        pipe_state = SH_PIPE_IDLE;
+        return false;
+    }
+    // SH_PIPE_COMPILE: slot7 の出力を検証する (常時、VERIFY
+    // OFF でも省略しない)。
+    const uint8_t *ud =
+        (const uint8_t *)(TAPE_PSRAM + 7u * TAPE_SIZE);
+    uint32_t ulen = tape_wp[7];
+    bool vok = sh_unt_verify(ud, ulen) == 0;
+    sh_pipe_action_t act =
+        sh_pipe_on_return(pipe_state, stat, vok, pipe_build);
+    if (act == SH_PIPE_ACT_DONE_FAIL) {
+        printf("COMPILE FAILED\n");
+        a_set_name(7, "");  // スクラッチの名前は落とす
+        pipe_state = SH_PIPE_IDLE;
+        return false;
+    }
+    // 成功: 宛先へ写し、サイズと sum を表示する。
+    uint16_t usum = com_bsd_sum(ud, ulen);
+    if (pipe_didx != 7) {
+        memmove((void *)(TAPE_PSRAM + (size_t)pipe_didx * TAPE_SIZE),
+                ud, (size_t)ulen);
+        tape_rp[pipe_didx] = 0;
+        tape_wp[pipe_didx] = ulen;
+        slot_sum[pipe_didx] = usum;
+        a_set_name(7, "");  // スクラッチの名前は落とす
+    }
+    a_set_name(pipe_didx, pipe_dst_name);
+    char dn[SH_NAME_MAX + 1];
+    if (pipe_dst_name[0]) {
+        strncpy(dn, pipe_dst_name, SH_NAME_MAX);
+        dn[SH_NAME_MAX] = '\0';
+    } else {
+        snprintf(dn, sizeof dn, "SLOT%d", pipe_didx);
+    }
+    printf("%s %lu %04X\n", dn, (unsigned long)ulen,
+           (unsigned)usum);
+    if (act == SH_PIPE_ACT_LAUNCH_RUN) {
+        // BUILD: slot7 のユニットをそのまま AUTO 実行する。
+        pipe_state = SH_PIPE_RUN;
+        pipe_build = false;
+        current_image = &img_v;
+        set_tail(pipe_tail_raw, true);
+        pipe_verbose = shell_verbose;
+        return true;
+    }
+    pipe_state = SH_PIPE_IDLE;
+    return false;
+}
+
+// COMPILE / BUILD。src を slot6 へ、B:BCOMP.UNT を slot7 へ
+// 写し (slot6/7 スクラッチ正式化: 保存・復元なし)、RVM を
+// AUTO 起動する。帰還後の検証・宛先コピーは pipe_on_return。
+static bool verb_compile_build(const char *arg, bool build) {
+    char work[80];
+    strncpy(work, arg, sizeof work - 1);
+    work[sizeof work - 1] = '\0';
+    const char *src_tok = NULL;
+    const char *dst_tok = NULL;
+    const char *tail_raw = "";
+    bool verbose = false;
+    if (build) {
+        // BUILD src [tail...] [/V]: 第1トークンが src、残りは
+        // RUN 段のテール (dst は既定名のみ)。
+        char *p = work;
+        while (*p == ' ') {
+            p++;
+        }
+        src_tok = p;
+        while (*p && *p != ' ') {
+            p++;
+        }
+        if (*p) {
+            *p++ = '\0';
+            while (*p == ' ') {
+                p++;
+            }
+            tail_raw = p;
+        }
+        if (!*src_tok) {
+            printf("Bad command or file name\n");
+            return false;
+        }
+        verbose = tail_has_verbose(tail_raw);
+    } else {
+        verb_args_t va;
+        parse_verb_args(work, &va);
+        if (va.bad_switch || va.sw_p || va.sw_w || va.sw_y) {
+            printf("Invalid switch\n");
+            return false;
+        }
+        if (va.nfile < 1 || va.nfile > 2) {
+            printf("Bad command or file name\n");
+            return false;
+        }
+        src_tok = va.file[0];
+        dst_tok = va.nfile == 2 ? va.file[1] : NULL;
+        verbose = va.sw_v;
+    }
+    int sidx;
+    if (!resolve_read_or_report(src_tok, &sidx)) {
+        return false;
+    }
+    sh_file_t srcf = shell_snap[sidx];  // 以後の snapshot 再構築に備える
+    int n = build_snapshot();
+    // 宛先解決 (コピー前に確定する。slot6/7 上書きの影響を受けない)。
+    sh_spec_t dsp;
+    memset(&dsp, 0, sizeof dsp);
+    dsp.drive = -1;
+    dsp.slot = -1;
+    char dname[SH_NAME_MAX + 1];
+    if (dst_tok != NULL) {
+        if (!parse_spec_or_report(dst_tok, &dsp)) {
+            return false;
+        }
+        if (dsp.drive_only) {
+            int dd = dsp.drive;
+            char sd[SH_NAME_MAX + 1];
+            sh_display_name(&srcf, sd);
+            if (!sh_compile_dst_name(sd, dname)) {
+                printf("Invalid file name\n");
+                return false;
+            }
+            memset(&dsp, 0, sizeof dsp);
+            dsp.drive = dd;
+            dsp.slot = -1;
+            strcpy(dsp.name, dname);
+        } else if (dsp.empty) {
+            printf("Bad command or file name\n");
+            return false;
+        }
+    } else {
+        char sd[SH_NAME_MAX + 1];
+        sh_display_name(&srcf, sd);
+        if (!sh_compile_dst_name(sd, dname)) {
+            printf("Invalid file name\n");
+            return false;
+        }
+        dsp.drive = SH_DRIVE_A;
+        strcpy(dsp.name, dname);
+    }
+    int didx;
+    char name_out[SH_NAME_MAX + 1] = "";
+    int rc = sh_resolve_write(shell_snap, n, &dsp, cur_drive,
+                              &didx, name_out);
+    if (rc != SH_OK) {
+        print_sh_err(rc);
+        return false;
+    }
+    const flash_cat_entry_t *bc = cat_find("BCOMP.UNT");
+    if (bc == NULL || bc->data == NULL) {
+        printf("File not found\n");
+        return false;
+    }
+    // src→slot6 (src が slot7 でも先に写すので安全)。
+    a_copy_data(6, &srcf);
+    if (srcf.name[0] &&
+        !sh_name_taken(shell_snap, n, SH_DRIVE_A, srcf.name, 6)) {
+        a_set_name(6, srcf.name);
+    } else {
+        a_set_name(6, "");
+    }
+    // BCOMP.UNT→slot7。
+    memmove((void *)(TAPE_PSRAM + 7u * TAPE_SIZE), bc->data,
+            (size_t)bc->len);
+    tape_rp[7] = 0;
+    tape_wp[7] = bc->len;
+    slot_sum[7] = bc->sum;
+    a_set_name(7, "BCOMP.UNT");
+    // パイプライン状態を設定して AUTO 起動する (テールは空。
+    // BUILD のテールは RUN 段で設定する)。
+    pipe_state = SH_PIPE_COMPILE;
+    pipe_build = build;
+    pipe_verbose = verbose;
+    pipe_didx = didx;
+    strncpy(pipe_dst_name, name_out, SH_NAME_MAX);
+    pipe_dst_name[SH_NAME_MAX] = '\0';
+    strncpy(pipe_tail_raw, tail_raw, sizeof pipe_tail_raw - 1);
+    pipe_tail_raw[sizeof pipe_tail_raw - 1] = '\0';
+    current_image = &img_v;
+    set_tail("", true);
+    shell_verbose = verbose;
+    return true;
+}
+
 // true = current_image を実行する。false = Q (従来パークへ)。
 // プロンプトは "A> "/"B> " (ベンチ顔では "<slot>> ")。旧単キーは
 // 1 文字コマンドとして存続する (E/M/R/V/G/S/Q、L は LOAD の別名)。
 // 動詞不一致時は裸ファイル名起動へ落ちる。
 static bool shell_loop(void) {
     char line[80];
+    // AUTO 起動の帰還処理 (BUILD の RUN 段起動時はそのまま true)。
+    if (pipe_state != SH_PIPE_IDLE && pipe_on_return()) {
+        return true;
+    }
     for (;;) {
         char prompt[16];
         build_prompt(prompt, sizeof prompt);
@@ -2759,9 +3017,14 @@ static bool shell_loop(void) {
             if (bare_launch("BASIC", arg)) {
                 return true;
             }
-        } else if (strcmp(verb, "COMPILE") == 0 ||
-                   strcmp(verb, "BUILD") == 0) {
-            printf("Bad command or file name\n");  // Step3 で実装
+        } else if (strcmp(verb, "COMPILE") == 0) {
+            if (verb_compile_build(arg, false)) {
+                return true;
+            }
+        } else if (strcmp(verb, "BUILD") == 0) {
+            if (verb_compile_build(arg, true)) {
+                return true;
+            }
         } else if (strcmp(verb, "S") == 0) {
             cmd_status();
         } else if (strcmp(verb, "HELP") == 0) {
