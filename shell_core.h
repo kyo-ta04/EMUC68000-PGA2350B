@@ -1005,6 +1005,12 @@ static inline bool sh_compile_dst_name(const char *src_display,
     keep = stem_len > (size_t)(SH_NAME_MAX - 4)
                ? (size_t)(SH_NAME_MAX - 4)
                : stem_len;
+    /* A stem ending in '.' (from truncation or the source name)
+     * would give "..UNT"; drop trailing dots. */
+    while (keep > 0 && src_display[keep - 1] == '.')
+        keep--;
+    if (keep == 0)
+        return false;
     memcpy(out, src_display, keep);
     memcpy(out + keep, ".UNT", 5);
     return true;
