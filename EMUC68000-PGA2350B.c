@@ -309,8 +309,6 @@ static volatile uint8_t __attribute__((section(".scratch_x"))) uart_tx_data; // 
 static volatile uint8_t __attribute__((section(".scratch_x"))) uart_rx_data; // 受信データバッファ(PicoからZ80へ: 1バイト)
 static volatile bool __attribute__((section(".scratch_x"))) uart_tx_ready; // 送信可フラグ (true=Ready, false=Busy)
 static volatile bool __attribute__((section(".scratch_x"))) uart_rx_ready; // 受信完了フラグ (true=Ready, false=Empty)
-static uint8_t rx_ring[64];
-static unsigned rx_ring_head, rx_ring_tail;
 static volatile bool __attribute__((section(".scratch_x"))) exit_flag = false;
 static volatile bool reset_off_requested = false;
 static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
@@ -337,7 +335,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r27-2026-12-06"
+#define FW_REV "r27-2026-12-07"
 #define TAPE_SIZE   0x100000u   // 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -734,24 +732,18 @@ void uart_task(void) {
             acia_output_usb(uart_tx_data);
             uart_tx_ready = true; // 送信完了（readyに戻す）
         }
-        // 受信は常に吸い上げる: 68K が RX を消費しない状態でも
-        // Ctrl-\\ が未読バイトの後ろに埋まらないようにする
-        // (2026-12-05 実機ハング時に脱出できなかった)。
-        {
+        // 受信は 1 バイトゲート式: 68K が RX を消費した
+        // ときだけ USB から次を取り込む (バッファリングは
+        // 取りこぼしの原因になるため入れない。68K が
+        // 消費しない状態では Ctrl-\ が効かないことが
+        // あるが、それは承知の上 -- Kyo 2026-12-07)。
+        if (!uart_rx_ready) {
             int ch = getchar_timeout_us(0);
-            if (ch == 0x1C) {
-                break;
-            }
             if (ch >= 0) {
-                unsigned next = (rx_ring_head + 1u) & 63u;
-                if (next != rx_ring_tail) {
-                    rx_ring[rx_ring_head] = (uint8_t)ch;
-                    rx_ring_head = next;
+                if (ch == 0x1C) { // Ctrl-\で終了
+                    break;
                 }
-            }
-            if (!uart_rx_ready && rx_ring_tail != rx_ring_head) {
-                uart_rx_data = rx_ring[rx_ring_tail];
-                rx_ring_tail = (rx_ring_tail + 1u) & 63u;
+                uart_rx_data = (uint8_t)ch;
                 uart_rx_ready = true;
             }
         }
