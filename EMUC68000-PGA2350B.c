@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08e"
+#define FW_REV "r28-2026-12-08f"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -1442,6 +1442,36 @@ static void a_copy_data(int dst, const sh_file_t *src) {
     slot_sum[dst] = src->sum;
 }
 
+// パターン filespec を解釈する (Step7)。失敗時は文言を出して false。
+static bool parse_pattern_or_report(const char *s, sh_pat_t *pt) {
+    if (spec_drive_invalid(s)) {
+        printf("Invalid drive specification\n");
+        return false;
+    }
+    int rc = sh_parse_pattern_spec(s, pt);
+    if (rc != SH_OK) {
+        print_sh_err(rc);
+        return false;
+    }
+    return true;
+}
+
+// パターン一致スロット一覧 (スナップショット再構築込み)。
+// 返り値は一致件数。slots は TAPE_VALID_SLOTS 件分あること。
+// スロット番号は操作をまたいでも安定な同一性として使う
+// (各件の処理前にスナップショットを作り直す)。
+static int collect_pattern_slots(const sh_pat_t *pt, int *slots) {
+    int idx[TAPE_VALID_SLOTS];
+    int n = build_snapshot();
+    int drive = pt->drive >= 0 ? pt->drive : cur_drive;
+    int cnt = sh_collect_matches(shell_snap, n, drive, pt->pattern,
+                                 idx, (int)TAPE_VALID_SLOTS);
+    for (int i = 0; i < cnt && i < (int)TAPE_VALID_SLOTS; i++) {
+        slots[i] = shell_snap[idx[i]].slot;
+    }
+    return cnt;
+}
+
 // 読取解決 (失敗時は文言を出して false)。
 static bool resolve_read_or_report(const char *tok, int *idx_out) {
     sh_spec_t sp;
@@ -1714,7 +1744,7 @@ static void print_image_list(void) {
 // 通常 DIR は sh_format_dir の DOS 書式を verb_dir が直接駆動する。
 static void print_catalog(void) {
     int n = build_snapshot();
-    sh_format_dir(shell_snap, n, -1, NULL, false, true,
+    sh_format_dir(shell_snap, n, -1, NULL, false, false, true,
                   b_is_modified(), emit_plain_line, NULL);
 }
 
@@ -1866,6 +1896,22 @@ static bool verb_dir(const char *arg) {
     }
     int n = build_snapshot();
     page_ctx_t pc = { va.sw_p, 0, false };
+    if (va.nfile == 1 && sh_has_wildcard(va.file[0])) {
+        // Step7: パターン絞り込み (フッタ件数は一致件数、
+        // 空きスロット数は全体のまま。一致なしは File not found)。
+        sh_pat_t pt;
+        if (!parse_pattern_or_report(va.file[0], &pt)) {
+            return false;
+        }
+        int df = pt.drive >= 0 ? pt.drive : cur_drive;
+        int rc = sh_format_dir(shell_snap, n, df, pt.pattern, true,
+                               va.sw_w, bench_face, b_is_modified(),
+                               emit_paged_line, &pc);
+        if (rc == 0) {
+            printf("File not found\n");
+        }
+        return false;
+    }
     if (bench_face) {
         int bfilter = -1;
         if (va.nfile == 1) {
@@ -1896,7 +1942,8 @@ static bool verb_dir(const char *arg) {
                 return false;
             }
         }
-        int rc = sh_format_dir(shell_snap, n, bfilter, NULL, va.sw_w, true,
+        int rc = sh_format_dir(shell_snap, n, bfilter, NULL, false,
+                               va.sw_w, true,
                                b_is_modified(), emit_paged_line, &pc);
         if (rc < 0) {
             print_sh_err(rc);
@@ -1935,7 +1982,7 @@ static bool verb_dir(const char *arg) {
             return false;
         }
     }
-    int rc = sh_format_dir(shell_snap, n, drive_filter, exact_p,
+    int rc = sh_format_dir(shell_snap, n, drive_filter, exact_p, false,
                            va.sw_w, false, b_is_modified(),
                            emit_paged_line, &pc);
     if (exact_p != NULL && rc == 0) {
@@ -2003,6 +2050,42 @@ static bool verb_type(const char *arg) {
     return false;
 }
 
+// 1件コピー本体。sidx はスロット番号 (= スナップショット行)。
+// 失敗文言はここで出す。成功時は true (件数表示は呼び出し側)。
+static bool do_copy(int sidx, sh_spec_t *dsp) {
+    int n = build_snapshot();
+    char src_name[SH_NAME_MAX + 1];
+    sh_display_name(&shell_snap[sidx], src_name);
+    int didx;
+    char name_out[SH_NAME_MAX + 1] = "";
+    int rc = sh_resolve_write(shell_snap, n, dsp, cur_drive, &didx,
+                              name_out);
+    if (rc != SH_OK) {
+        print_sh_err(rc);
+        return false;
+    }
+    if (didx == sidx) {
+        printf("File cannot be copied onto itself\n");
+        return false;
+    }
+    if (didx >= (int)TAPE_PSRAM_SLOTS) {
+        printf("Access denied\n");
+        return false;
+    }
+    if (dsp->slot >= 0 && dsp->name[0] == '\0') {
+        // 数値スロット宛は「置き場」指定: 元ファイルの名前を採用
+        // する (MOVE のスロット宛と統一)。
+        if (sh_name_taken(shell_snap, n, SH_DRIVE_A, src_name, didx)) {
+            printf("Duplicate file name or file not found\n");
+            return false;
+        }
+        strcpy(name_out, src_name);
+    }
+    a_copy_data(didx, &shell_snap[sidx]);
+    a_set_name(didx, name_out);
+    return true;
+}
+
 static bool verb_copy(const char *arg) {
     char work[80];
     verb_args_t va;
@@ -2017,11 +2100,85 @@ static bool verb_copy(const char *arg) {
         printf("Bad command or file name\n");
         return false;
     }
+    if (va.nfile == 2 && sh_has_wildcard(va.file[1])) {
+        // 宛先パターンは対象外 (改名は REN の語幹写像で)。
+        printf("Invalid file name\n");
+        return false;
+    }
+    if (sh_has_wildcard(va.file[0])) {
+        // Step7: 複数ソース → ドライブ宛の反復形。
+        sh_pat_t pt;
+        if (!parse_pattern_or_report(va.file[0], &pt)) {
+            return false;
+        }
+        int slots[TAPE_VALID_SLOTS];
+        int cnt = collect_pattern_slots(&pt, slots);
+        if (cnt == 0) {
+            printf("File not found\n");
+            return false;
+        }
+        int dst_drive;
+        bool drive_dest;
+        sh_spec_t dsp;
+        memset(&dsp, 0, sizeof dsp);
+        dsp.drive = -1;
+        dsp.slot = -1;
+        if (va.nfile == 1) {
+            dst_drive = cur_drive;
+            drive_dest = true;
+        } else {
+            if (!parse_spec_or_report(va.file[1], &dsp)) {
+                return false;
+            }
+            if (dsp.drive_only) {
+                dst_drive = dsp.drive;
+                drive_dest = true;
+            } else if (dsp.empty) {
+                printf("Bad command or file name\n");
+                return false;
+            } else {
+                dst_drive = -1;
+                drive_dest = false;
+            }
+        }
+        if (!drive_dest) {
+            // ファイル名宛は単一ソース時のみ。
+            if (cnt > 1) {
+                printf("Invalid parameter\n");
+                return false;
+            }
+            if (do_copy(slots[0], &dsp)) {
+                printf("1 file(s) copied\n");
+            }
+            return false;
+        }
+        if (dst_drive == SH_DRIVE_B) {
+            printf("Access denied\n");
+            return false;
+        }
+        int copied = 0;
+        for (int k = 0; k < cnt; k++) {
+            build_snapshot();
+            char src_name[SH_NAME_MAX + 1];
+            sh_display_name(&shell_snap[slots[k]], src_name);
+            sh_spec_t d2;
+            memset(&d2, 0, sizeof d2);
+            d2.drive = SH_DRIVE_A;
+            d2.slot = -1;
+            strcpy(d2.name, src_name);
+            if (do_copy(slots[k], &d2)) {
+                copied++;
+            }
+        }
+        printf("%d file(s) copied\n", copied);
+        return false;
+    }
     int sidx;
     if (!resolve_read_or_report(va.file[0], &sidx)) {
         return false;
     }
     int n = build_snapshot();
+    (void)n;
     char src_name[SH_NAME_MAX + 1];
     sh_display_name(&shell_snap[sidx], src_name);
     sh_spec_t dsp;
@@ -2046,35 +2203,92 @@ static bool verb_copy(const char *arg) {
             return false;
         }
     }
-    int didx;
-    char name_out[SH_NAME_MAX + 1] = "";
-    int rc = sh_resolve_write(shell_snap, n, &dsp, cur_drive, &didx,
-                              name_out);
-    if (rc != SH_OK) {
-        print_sh_err(rc);
-        return false;
+    if (do_copy(sidx, &dsp)) {
+        printf("1 file(s) copied\n");
     }
-    if (didx == sidx) {
-        printf("File cannot be copied onto itself\n");
-        return false;
-    }
-    if (didx >= (int)TAPE_PSRAM_SLOTS) {
-        printf("Access denied\n");
-        return false;
-    }
-    if (dsp.slot >= 0 && dsp.name[0] == '\0') {
-        // 数値スロット宛は「置き場」指定: 元ファイルの名前を採用
-        // する (MOVE のスロット宛と統一)。
-        if (sh_name_taken(shell_snap, n, SH_DRIVE_A, src_name, didx)) {
-            printf("Duplicate file name or file not found\n");
-            return false;
-        }
-        strcpy(name_out, src_name);
-    }
-    a_copy_data(didx, &shell_snap[sidx]);
-    a_set_name(didx, name_out);
-    printf("1 file(s) copied\n");
     return false;
+}
+
+// 1件 MOVE 本体 (文言・成功表示込み)。sidx はスロット番号。
+static void move_one(int sidx, sh_spec_t *dspp) {
+    sh_spec_t dsp = *dspp;
+    int n = build_snapshot();
+    int src_drive = shell_snap[sidx].drive;
+    int dst_drive = dsp.drive >= 0 ? dsp.drive
+                    : (dsp.slot >= 0 ? drive_of_slot(dsp.slot)
+                                     : cur_drive);
+    if (src_drive != dst_drive) {
+        printf("Access denied\n");  // A->B / B->A はともに拒否
+        return;
+    }
+    if (src_drive == SH_DRIVE_B) {
+        if (b_ro[sidx - (int)TAPE_PSRAM_SLOTS]) {
+            printf("Access denied\n");
+            return;
+        }
+        if (!dsp.name[0] || (dsp.slot >= 0 && dsp.slot != sidx)) {
+            printf("Invalid file name\n");
+            return;
+        }
+        if (strcmp(dsp.name, shell_snap[sidx].name) == 0 ||
+            sh_name_taken(shell_snap, n, SH_DRIVE_B, dsp.name, sidx)) {
+            printf("Duplicate file name or file not found\n");
+            return;
+        }
+        b_set_name(sidx - (int)TAPE_PSRAM_SLOTS, dsp.name);
+        printf("1 file(s) moved\n");
+        return;
+    }
+    // A: -> A: (改名相当)
+    if (dsp.drive_only) {
+        printf("Duplicate file name or file not found\n");
+        return;
+    }
+    if (dsp.slot >= 0) {
+        int didx = dsp.slot;
+        if (didx == sidx) {
+            if (!dsp.name[0] ||
+                (shell_snap[sidx].name[0] &&
+                 strcmp(dsp.name, shell_snap[sidx].name) == 0) ||
+                sh_name_taken(shell_snap, n, SH_DRIVE_A, dsp.name,
+                              sidx)) {
+                printf("Duplicate file name or file not found\n");
+                return;
+            }
+            a_set_name(sidx, dsp.name);
+            printf("1 file(s) moved\n");
+            return;
+        }
+        if (!sh_is_empty_slot(&shell_snap[didx])) {
+            printf("Duplicate file name or file not found\n");
+            return;
+        }
+        const char *newname = dsp.name[0] ? dsp.name
+                                          : shell_snap[sidx].name;
+        if (newname[0] &&
+            sh_name_taken(shell_snap, n, SH_DRIVE_A, newname, sidx)) {
+            printf("Duplicate file name or file not found\n");
+            return;
+        }
+        a_copy_data(didx, &shell_snap[sidx]);
+        a_set_name(didx, newname);
+        a_clear_slot(sidx);
+        printf("1 file(s) moved\n");
+        return;
+    }
+    if (!dsp.name[0]) {
+        printf("Invalid file name\n");
+        return;
+    }
+    if ((shell_snap[sidx].name[0] &&
+         strcmp(dsp.name, shell_snap[sidx].name) == 0) ||
+        sh_name_taken(shell_snap, n, SH_DRIVE_A, dsp.name, sidx)) {
+        printf("Duplicate file name or file not found\n");
+        return;
+    }
+    a_set_name(sidx, dsp.name);
+    printf("1 file(s) moved\n");
+    return;
 }
 
 static bool verb_move(const char *arg) {
@@ -2091,90 +2305,59 @@ static bool verb_move(const char *arg) {
         printf("Bad command or file name\n");
         return false;
     }
+    if (sh_has_wildcard(va.file[1])) {
+        // 宛先パターンは対象外 (改名は REN の語幹写像で)。
+        printf("Invalid file name\n");
+        return false;
+    }
+    if (sh_has_wildcard(va.file[0])) {
+        // Step7: COPY と同じ反復形 (宛先はドライブ形が必須)。
+        // ドライブ間 MOVE は設計 §2 で禁止のため、同ドライブ
+        // 宛は単一形の文言 (A: Duplicate / B: Invalid file
+        // name) を1回出して終わる。
+        sh_pat_t pt;
+        if (!parse_pattern_or_report(va.file[0], &pt)) {
+            return false;
+        }
+        int slots[TAPE_VALID_SLOTS];
+        int cnt = collect_pattern_slots(&pt, slots);
+        if (cnt == 0) {
+            printf("File not found\n");
+            return false;
+        }
+        sh_spec_t dsp;
+        if (!parse_spec_or_report(va.file[1], &dsp)) {
+            return false;
+        }
+        if (!dsp.drive_only) {
+            if (cnt > 1) {
+                printf("Invalid parameter\n");
+                return false;
+            }
+            move_one(slots[0], &dsp);
+            return false;
+        }
+        int src_drive = pt.drive >= 0 ? pt.drive : cur_drive;
+        if (src_drive != dsp.drive) {
+            printf("Access denied\n");
+            return false;
+        }
+        if (src_drive == SH_DRIVE_B) {
+            printf("Invalid file name\n");
+        } else {
+            printf("Duplicate file name or file not found\n");
+        }
+        return false;
+    }
     int sidx;
     if (!resolve_read_or_report(va.file[0], &sidx)) {
         return false;
     }
-    int n = build_snapshot();
     sh_spec_t dsp;
     if (!parse_spec_or_report(va.file[1], &dsp)) {
         return false;
     }
-    int src_drive = shell_snap[sidx].drive;
-    int dst_drive = dsp.drive >= 0 ? dsp.drive
-                    : (dsp.slot >= 0 ? drive_of_slot(dsp.slot)
-                                     : cur_drive);
-    if (src_drive != dst_drive) {
-        printf("Access denied\n");  // A->B / B->A はともに拒否
-        return false;
-    }
-    if (src_drive == SH_DRIVE_B) {
-        if (b_ro[sidx - (int)TAPE_PSRAM_SLOTS]) {
-            printf("Access denied\n");
-            return false;
-        }
-        if (!dsp.name[0] || (dsp.slot >= 0 && dsp.slot != sidx)) {
-            printf("Invalid file name\n");
-            return false;
-        }
-        if (strcmp(dsp.name, shell_snap[sidx].name) == 0 ||
-            sh_name_taken(shell_snap, n, SH_DRIVE_B, dsp.name, sidx)) {
-            printf("Duplicate file name or file not found\n");
-            return false;
-        }
-        b_set_name(sidx - (int)TAPE_PSRAM_SLOTS, dsp.name);
-        printf("1 file(s) moved\n");
-        return false;
-    }
-    // A: -> A: (改名相当)
-    if (dsp.drive_only) {
-        printf("Duplicate file name or file not found\n");
-        return false;
-    }
-    if (dsp.slot >= 0) {
-        int didx = dsp.slot;
-        if (didx == sidx) {
-            if (!dsp.name[0] ||
-                (shell_snap[sidx].name[0] &&
-                 strcmp(dsp.name, shell_snap[sidx].name) == 0) ||
-                sh_name_taken(shell_snap, n, SH_DRIVE_A, dsp.name,
-                              sidx)) {
-                printf("Duplicate file name or file not found\n");
-                return false;
-            }
-            a_set_name(sidx, dsp.name);
-            printf("1 file(s) moved\n");
-            return false;
-        }
-        if (!sh_is_empty_slot(&shell_snap[didx])) {
-            printf("Duplicate file name or file not found\n");
-            return false;
-        }
-        const char *newname = dsp.name[0] ? dsp.name
-                                          : shell_snap[sidx].name;
-        if (newname[0] &&
-            sh_name_taken(shell_snap, n, SH_DRIVE_A, newname, sidx)) {
-            printf("Duplicate file name or file not found\n");
-            return false;
-        }
-        a_copy_data(didx, &shell_snap[sidx]);
-        a_set_name(didx, newname);
-        a_clear_slot(sidx);
-        printf("1 file(s) moved\n");
-        return false;
-    }
-    if (!dsp.name[0]) {
-        printf("Invalid file name\n");
-        return false;
-    }
-    if ((shell_snap[sidx].name[0] &&
-         strcmp(dsp.name, shell_snap[sidx].name) == 0) ||
-        sh_name_taken(shell_snap, n, SH_DRIVE_A, dsp.name, sidx)) {
-        printf("Duplicate file name or file not found\n");
-        return false;
-    }
-    a_set_name(sidx, dsp.name);
-    printf("1 file(s) moved\n");
+    move_one(sidx, &dsp);
     return false;
 }
 
@@ -2190,6 +2373,51 @@ static bool verb_del(const char *arg) {
     }
     if (va.nfile != 1) {
         printf("Bad command or file name\n");
+        return false;
+    }
+    if (sh_has_wildcard(va.file[0])) {
+        // Step7: 一致全件が対象。確認は現行形 (ファイルごと、
+        // /Y で抑止)。B: は各件非表示化 (ro は Access denied)。
+        sh_pat_t pt;
+        if (!parse_pattern_or_report(va.file[0], &pt)) {
+            return false;
+        }
+        int slots[TAPE_VALID_SLOTS];
+        int cnt = collect_pattern_slots(&pt, slots);
+        if (cnt == 0) {
+            printf("File not found\n");
+            return false;
+        }
+        int deleted = 0;
+        for (int k = 0; k < cnt; k++) {
+            int slot = slots[k];
+            build_snapshot();
+            const sh_file_t *f = &shell_snap[slot];
+            if (f->hidden || sh_is_empty_slot(f)) {
+                continue;
+            }
+            if (slot >= (int)TAPE_PSRAM_SLOTS &&
+                b_ro[slot - (int)TAPE_PSRAM_SLOTS]) {
+                printf("Access denied\n");
+                continue;
+            }
+            if (!va.sw_y) {
+                char dn[SH_NAME_MAX + 1];
+                sh_display_name(f, dn);
+                if (!confirm_delete(dn)) {
+                    continue;
+                }
+            }
+            if (slot < (int)TAPE_PSRAM_SLOTS) {
+                a_clear_slot(slot);
+            } else {
+                b_hidden[slot - (int)TAPE_PSRAM_SLOTS] = true;
+            }
+            deleted++;
+        }
+        if (deleted > 0) {
+            printf("%d file(s) deleted\n", deleted);
+        }
         return false;
     }
     int idx;
@@ -2229,6 +2457,86 @@ static bool verb_ren(const char *arg) {
     }
     if (va.nfile != 2) {
         printf("Bad command or file name\n");
+        return false;
+    }
+    if (sh_has_wildcard(va.file[0]) || sh_has_wildcard(va.file[1])) {
+        // Step7: 語幹写像 (sh_ren_map_name) の反復形。
+        // 件ごとに写像→重複検査→改名。失敗は件ごとに文言を
+        // 出して続行し、成功件数を末尾に出す。
+        sh_pat_t opt, npt;
+        if (!parse_pattern_or_report(va.file[1], &npt)) {
+            return false;
+        }
+        int slots[TAPE_VALID_SLOTS];
+        int cnt;
+        int src_drive;
+        if (sh_has_wildcard(va.file[0])) {
+            if (!parse_pattern_or_report(va.file[0], &opt)) {
+                return false;
+            }
+            src_drive = opt.drive >= 0 ? opt.drive : cur_drive;
+            cnt = collect_pattern_slots(&opt, slots);
+        } else {
+            // 旧側が単一形 (数値スロット等) で新側だけ
+            // パターンの場合: 単一解決した1件に写像する。
+            int sidx;
+            if (!resolve_read_or_report(va.file[0], &sidx)) {
+                return false;
+            }
+            slots[0] = sidx;
+            cnt = 1;
+            src_drive = shell_snap[sidx].drive;
+        }
+        if (npt.drive >= 0 && npt.drive != src_drive) {
+            printf("Invalid file name\n");
+            return false;
+        }
+        if (cnt == 0) {
+            printf("File not found\n");
+            return false;
+        }
+        int renamed = 0;
+        for (int k = 0; k < cnt; k++) {
+            int slot = slots[k];
+            int n = build_snapshot();
+            const sh_file_t *f = &shell_snap[slot];
+            if (f->hidden || sh_is_empty_slot(f)) {
+                continue;
+            }
+            char disp[SH_NAME_MAX + 1];
+            sh_display_name(f, disp);
+            char newname[SH_NAME_MAX + 1];
+            if (!sh_ren_map_name(disp, npt.pattern, newname)) {
+                printf("Invalid file name\n");
+                continue;
+            }
+            if (f->drive == SH_DRIVE_B) {
+                if (b_ro[slot - (int)TAPE_PSRAM_SLOTS]) {
+                    printf("Access denied\n");
+                    continue;
+                }
+                if (strcmp(newname, f->name) == 0 ||
+                    sh_name_taken(shell_snap, n, SH_DRIVE_B, newname,
+                                  slot)) {
+                    printf("Duplicate file name or file not found\n");
+                    continue;
+                }
+                b_set_name(slot - (int)TAPE_PSRAM_SLOTS, newname);
+            } else {
+                if ((f->name[0] &&
+                     strcmp(newname, f->name) == 0) ||
+                    sh_name_taken(shell_snap, n, SH_DRIVE_A, newname,
+                                  slot)) {
+                    printf("Duplicate file name or file not found\n");
+                    continue;
+                }
+                a_set_name(slot, newname);
+            }
+            renamed++;
+        }
+        if (renamed > 0) {
+            printf("%d file(s) renamed\n", renamed);
+        }
         return false;
     }
     int sidx;

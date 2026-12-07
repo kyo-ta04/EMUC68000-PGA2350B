@@ -194,6 +194,145 @@ static inline bool sh_has_wildcard(const char *in)
     return strchr(in, '*') != NULL || strchr(in, '?') != NULL;
 }
 
+/* ------------------------------------------------------------------ */
+/* wildcards (Step 7)                                                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * DOS-style wildcard matching over the shell's 1-16 char names.
+ * A name or pattern is split at its FIRST '.' into a stem field
+ * and an extension field (the extension is "" when there is no
+ * dot).  Fields match with DOS FCB semantics:
+ *   '*'  matches the rest of the field (any text, including
+ *        none; pattern text after '*' in the field is ignored,
+ *        as in DOS where '*' fills the field with '?')
+ *   '?'  matches one character, or the end of the field (the
+ *        trailing space padding of the DOS form)
+ *   else the character must match exactly; a literal against
+ *        an exhausted field fails
+ * A pattern field that ends while name characters remain does
+ * not match.  A pattern with no '.' matches any extension
+ * (the DOS default, so "FOO" and "FOO*" match "FOO.BAS"); a
+ * pattern ending in '.' matches only extensionless names.
+ * Both inputs must already be normalized (sh_normalize_name /
+ * sh_normalize_pattern).
+ */
+
+/* Normalize a wildcard pattern: 1-16 chars of [A-Za-z0-9._-*?],
+ * uppercased.  On failure out (when non-NULL) is set to "". */
+static inline bool sh_normalize_pattern(const char *in,
+                                        char out[SH_NAME_MAX + 1])
+{
+    char tmp[SH_NAME_MAX + 1];
+    size_t n, i;
+    if (out != NULL)
+        out[0] = '\0';
+    if (in == NULL || out == NULL)
+        return false;
+    n = strlen(in);
+    if (n < 1 || n > (size_t)SH_NAME_MAX)
+        return false;
+    for (i = 0; i < n; i++) {
+        char c = sh__upper(in[i]);
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '_' || c == '-' || c == '*' ||
+              c == '?'))
+            return false;
+        tmp[i] = c;
+    }
+    tmp[n] = '\0';
+    memcpy(out, tmp, n + 1);
+    return true;
+}
+
+static inline void sh__split_name(const char *s, size_t *stem_len,
+                                  const char **ext, size_t *ext_len,
+                                  bool *has_dot)
+{
+    const char *dot = strchr(s, '.');
+    if (dot == NULL) {
+        *stem_len = strlen(s);
+        *ext = s + *stem_len;
+        *ext_len = 0;
+        *has_dot = false;
+    } else {
+        *stem_len = (size_t)(dot - s);
+        *ext = dot + 1;
+        *ext_len = strlen(dot + 1);
+        *has_dot = true;
+    }
+}
+
+static inline bool sh__field_match(const char *pat, size_t plen,
+                                   const char *name, size_t nlen)
+{
+    size_t pi = 0, ni = 0;
+    while (pi < plen) {
+        char pc = pat[pi++];
+        if (pc == '*')
+            return true;  /* rest of field: anything (DOS FCB) */
+        if (pc == '?') {
+            if (ni < nlen)
+                ni++;  /* else: matches the trailing padding */
+            continue;
+        }
+        if (ni >= nlen || name[ni] != pc)
+            return false;
+        ni++;
+    }
+    return ni == nlen;
+}
+
+static inline bool sh_wildcard_match(const char *pattern,
+                                     const char *name)
+{
+    size_t ps, pe, ns, ne;
+    const char *pext, *next;
+    bool pdot, ndot;
+    if (pattern == NULL || name == NULL)
+        return false;
+    sh__split_name(pattern, &ps, &pext, &pe, &pdot);
+    sh__split_name(name, &ns, &next, &ne, &ndot);
+    (void)ndot;
+    if (!sh__field_match(pattern, ps, name, ns))
+        return false;
+    if (!pdot)
+        return true;  /* no dot: any extension (DOS default) */
+    return sh__field_match(pext, pe, next, ne);
+}
+
+/* A parsed pattern filespec: optional drive prefix + pattern.
+ * Slot forms ("6:*.BAS") are not pattern specs. */
+typedef struct {
+    int drive;          /* -1 unspecified, else SH_DRIVE_* */
+    char pattern[SH_NAME_MAX + 1];
+} sh_pat_t;
+
+static inline int sh_parse_pattern_spec(const char *s, sh_pat_t *out)
+{
+    const char *p;
+    if (out == NULL)
+        return SH_ERR_INVALID;
+    out->drive = -1;
+    out->pattern[0] = '\0';
+    if (s == NULL)
+        return SH_ERR_INVALID;
+    p = s;
+    if (p[0] != '\0' && p[1] == ':') {
+        char d = sh__upper(p[0]);
+        if (d == 'A')
+            out->drive = SH_DRIVE_A;
+        else if (d == 'B')
+            out->drive = SH_DRIVE_B;
+        else
+            return SH_ERR_INVALID;
+        p += 2;
+    }
+    if (!sh_normalize_pattern(p, out->pattern))
+        return SH_ERR_INVALID;
+    return SH_OK;
+}
+
 /* Convert a drive-local (or global, drive < 0) slot number to a
  * global slot, range-checked against the drive sizes. */
 static inline bool sh__slot_convert(int drive, int v, int a_count,
@@ -396,6 +535,137 @@ static inline void sh_display_name(const sh_file_t *f,
             out[pos++] = rev[--r];
         out[pos] = '\0';
     }
+}
+
+/*
+ * Does row i match pattern for name-resolution purposes?
+ * Hidden and empty rows never match.  A named row matches on
+ * its real name.  An unnamed A: row holding data matches on
+ * its SLOTn pseudo-name, unless a real file of that name
+ * exists on the drive (real names win, as in sh_resolve_read;
+ * the shadowed row stays reachable by numeric slot spec).
+ */
+static inline bool sh_row_matches_pattern(const sh_file_t *f, int n,
+                                          int i, const char *pattern)
+{
+    char disp[SH_NAME_MAX + 1];
+    if (f == NULL || i < 0 || i >= n || pattern == NULL)
+        return false;
+    if (f[i].hidden || sh_is_empty_slot(&f[i]))
+        return false;
+    if (f[i].name[0] != '\0')
+        return sh_wildcard_match(pattern, f[i].name);
+    sh_display_name(&f[i], disp);
+    if (disp[0] == '\0')
+        return false;
+    if (sh__find_name(f, n, (int)f[i].drive, disp) >= 0)
+        return false;  /* pseudo-name shadowed by a real name */
+    return sh_wildcard_match(pattern, disp);
+}
+
+/*
+ * Collect the rows on drive matching pattern, in table order.
+ * Up to max_out row indices are stored in idx_out (when
+ * non-NULL); the return value is the total number of matches,
+ * which may exceed max_out.  An invalid drive matches nothing.
+ */
+static inline int sh_collect_matches(const sh_file_t *f, int n,
+                                     int drive, const char *pattern,
+                                     int *idx_out, int max_out)
+{
+    int i, cnt = 0;
+    if (f == NULL || n <= 0 || pattern == NULL)
+        return 0;
+    if (drive != SH_DRIVE_A && drive != SH_DRIVE_B)
+        return 0;
+    for (i = 0; i < n; i++) {
+        if ((int)f[i].drive != drive)
+            continue;
+        if (!sh_row_matches_pattern(f, n, i, pattern))
+            continue;
+        if (idx_out != NULL && cnt < max_out)
+            idx_out[cnt] = i;
+        cnt++;
+    }
+    return cnt;
+}
+
+/* Map one field for REN: walk the new pattern field; '?' copies
+ * the old character at the same position (nothing at padding),
+ * '*' copies the rest of the old field, a literal replaces.
+ * Positions advance in lockstep (DOS FCB rename semantics);
+ * old characters past the new field's end are dropped.  The
+ * output length never exceeds max(olen, nlen). */
+static inline size_t sh__map_field(const char *oldf, size_t olen,
+                                   const char *newf, size_t nlen,
+                                   char *out)
+{
+    size_t oi = 0, oo = 0, ni;
+    for (ni = 0; ni < nlen; ni++) {
+        char c = newf[ni];
+        if (c == '*') {
+            while (oi < olen)
+                out[oo++] = oldf[oi++];
+            break;
+        }
+        if (c == '?') {
+            if (oi < olen)
+                out[oo++] = oldf[oi];
+        } else {
+            out[oo++] = c;
+        }
+        oi++;
+    }
+    return oo;
+}
+
+/*
+ * Derive a REN destination name from old_name (a display name,
+ * already normalized) and a new-name pattern (normalized by
+ * sh_normalize_pattern), with DOS FCB stem mapping: the stem
+ * field is mapped by sh__map_field; the extension is mapped
+ * the same way when the pattern has a '.', and kept verbatim
+ * when it has none.  Returns false, with out set to "", when
+ * the mapped stem is empty or the result is not a valid name
+ * (e.g. longer than SH_NAME_MAX).
+ */
+static inline bool sh_ren_map_name(const char *old_name,
+                                   const char *new_pattern,
+                                   char out[SH_NAME_MAX + 1])
+{
+    size_t os, oe, ns, ne, sl, el, tl;
+    const char *oext, *next;
+    bool odot, ndot;
+    char stem[SH_NAME_MAX + 1];
+    char ext[SH_NAME_MAX + 1];
+    char tmp[2 * SH_NAME_MAX + 2];
+
+    if (out == NULL)
+        return false;
+    out[0] = '\0';
+    if (old_name == NULL || new_pattern == NULL)
+        return false;
+    sh__split_name(old_name, &os, &oext, &oe, &odot);
+    sh__split_name(new_pattern, &ns, &next, &ne, &ndot);
+    (void)odot;
+    sl = sh__map_field(old_name, os, new_pattern, ns, stem);
+    if (sl == 0)
+        return false;
+    if (ndot) {
+        el = sh__map_field(oext, oe, next, ne, ext);
+    } else {
+        el = oe;
+        memcpy(ext, oext, oe);
+    }
+    memcpy(tmp, stem, sl);
+    tl = sl;
+    if (el > 0) {
+        tmp[tl++] = '.';
+        memcpy(tmp + tl, ext, el);
+        tl += el;
+    }
+    tmp[tl] = '\0';
+    return sh_normalize_name(tmp, out);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1036,15 +1306,35 @@ static inline bool sh_compile_dst_name(const char *src_display,
  *   "        %d file(s)" (+ "      %d slot(s) free" on A:,
  *   + " (modified)" on B: when b_modified)
  * wide=true replaces file lines with display names in 18-char
- * fields, 4 per line (trailing spaces trimmed).  exact_name
- * (already normalized) restricts the listing to rows whose real
- * name matches; sections without a match are omitted, and zero
- * matches emit nothing at all.  drive_filter 0/1 selects one
- * drive; any other value lists A: then B:.
+ * fields, 4 per line (trailing spaces trimmed).  name_filter
+ * (already normalized) restricts the listing: with
+ * pattern_mode=false to rows whose real name equals it, with
+ * pattern_mode=true to rows matching it as a wildcard pattern
+ * (sh_row_matches_pattern: display names, SLOTn pseudo-names
+ * included under the real-name-wins rule).  Sections without a
+ * match are omitted, and zero matches emit nothing at all;
+ * the footer file count is the match count while the A: free
+ * slot count stays the whole-drive figure.  On the slot face
+ * only pattern_mode filters (against display names, hidden
+ * and empty rows included as displayed); an exact name_filter
+ * is ignored there.  drive_filter 0/1 selects one drive; any
+ * other value lists A: then B:.
  */
+static inline bool sh__dir_filter_ok(const sh_file_t *f, int n, int i,
+                                     const char *filter,
+                                     bool pattern_mode)
+{
+    if (filter == NULL)
+        return true;
+    if (pattern_mode)
+        return sh_row_matches_pattern(f, n, i, filter);
+    return strcmp(f[i].name, filter) == 0;
+}
+
 static inline int sh_format_dir(const sh_file_t *f, int n,
                                 int drive_filter,
-                                const char *exact_name, bool wide,
+                                const char *name_filter,
+                                bool pattern_mode, bool wide,
                                 bool slot_face, bool b_modified,
                                 void (*emit)(const char *line, void *ctx),
                                 void *ctx)
@@ -1064,6 +1354,12 @@ static inline int sh_format_dir(const sh_file_t *f, int n,
             int w;
             if (drive_filter == SH_DRIVE_A || drive_filter == SH_DRIVE_B) {
                 if ((int)f[i].drive != drive_filter)
+                    continue;
+            }
+            if (pattern_mode && name_filter != NULL) {
+                char disp[SH_NAME_MAX + 1];
+                sh_display_name(&f[i], disp);
+                if (!sh_wildcard_match(name_filter, disp))
                     continue;
             }
             rw = f[i].attrib_r ? "R-" : "RW";
@@ -1100,20 +1396,20 @@ static inline int sh_format_dir(const sh_file_t *f, int n,
                 if ((int)f[i].drive != d || f[i].hidden ||
                     sh_is_empty_slot(&f[i]))
                     continue;
-                if (exact_name != NULL &&
-                    strcmp(f[i].name, exact_name) != 0)
+                if (!sh__dir_filter_ok(f, n, i, name_filter,
+                                       pattern_mode))
                     continue;
                 cnt[d]++;
             }
         }
-        if (exact_name != NULL && cnt[0] + cnt[1] == 0)
+        if (name_filter != NULL && cnt[0] + cnt[1] == 0)
             return 0;
 
         for (d = 0; d < 2; d++) {
             int shown = 0;
             if (!want[d])
                 continue;
-            if (exact_name != NULL && cnt[d] == 0)
+            if (name_filter != NULL && cnt[d] == 0)
                 continue;
             snprintf(line, sizeof(line), " Volume in drive %c is %s",
                      d == SH_DRIVE_A ? 'A' : 'B',
@@ -1134,8 +1430,8 @@ static inline int sh_format_dir(const sh_file_t *f, int n,
                     if ((int)f[i].drive != d || f[i].hidden ||
                         sh_is_empty_slot(&f[i]))
                         continue;
-                    if (exact_name != NULL &&
-                        strcmp(f[i].name, exact_name) != 0)
+                    if (!sh__dir_filter_ok(f, n, i, name_filter,
+                                           pattern_mode))
                         continue;
                     sh_display_name(&f[i], disp);
                     w = snprintf(line + pos, sizeof(line) - (size_t)pos,
@@ -1168,8 +1464,8 @@ static inline int sh_format_dir(const sh_file_t *f, int n,
                     if ((int)f[i].drive != d || f[i].hidden ||
                         sh_is_empty_slot(&f[i]))
                         continue;
-                    if (exact_name != NULL &&
-                        strcmp(f[i].name, exact_name) != 0)
+                    if (!sh__dir_filter_ok(f, n, i, name_filter,
+                                           pattern_mode))
                         continue;
                     sh_display_name(&f[i], disp);
                     snprintf(line, sizeof(line), "%-17s%7lu %04X", disp,
