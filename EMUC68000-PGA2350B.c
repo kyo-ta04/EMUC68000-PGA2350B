@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08k2"
+#define FW_REV "r28-2026-12-08k3"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -544,13 +544,19 @@ static inline uint8_t tape_status(void) {
 // (念のため select/rewind でも無効化する)。ライン末尾が
 // ファイル終端を超えて読む分は FLASH 上の後続バイトで、
 // EOF 判定が先に効くため返されることはない。
-static uint8_t cat_line[8];
+static uint32_t cat_line_w[2];
 // ホストテスト (64 ビット) でもポインタを切り捨てないため
 // uintptr_t で持つ (ターゲットでは uint32_t と同幅)。
 static uintptr_t cat_line_base = UINTPTR_MAX;  // cat_line[0] の FLASH アドレス
 
+// フィルは 32 ビットロード 2 回で行う (FW k3)。memcpy は
+// 呼び出しとループで遅く、ライン先頭読みのサービス予算を
+// 超えて先頭バイト自体が化けた (k2 実機)。ワードロードは
+// 従来のバイトロード (ミス時はフィル待ち) と同等の遅延で、
+// 2 ワード目は同一ラインのヒットになる。
 static inline void cat_line_fill(uintptr_t base) {
-    memcpy(cat_line, (const void *)(uintptr_t)base, 8);
+    cat_line_w[0] = *(const uint32_t *)(uintptr_t)base;
+    cat_line_w[1] = *(const uint32_t *)(uintptr_t)(base + 4u);
     cat_line_base = base;
 }
 
@@ -573,7 +579,7 @@ static inline uint8_t tape_read_data(void) {
         if (base != cat_line_base) {
             cat_line_fill(base);
         }
-        r = cat_line[addr & 7u];
+        r = ((const uint8_t *)cat_line_w)[addr & 7u];
     }
     tape_rp[tape_slot]++;
     return r;
