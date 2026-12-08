@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08k3"
+#define FW_REV "r28-2026-12-08k4"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -673,6 +673,17 @@ void __time_critical_func(bus_emu(void)) {
                     uint32_t reg = io - (TAPE_BASE - 0x800000u);
                     // 0,2,4,6,8,10,12,14 (ワード単位)
                     if (rw) {           //  READ TAPE
+                        // テープ読みだけ DTACK ウェイトを入れる
+                        // (FW k4)。目録 DATA 読みの XIP フィル
+                        // 遅延はノーウエイト予算に収まらず、ライン
+                        // キャッシュでも先頭読みが化けた。サイクル
+                        // 検出直後に DTACK を上げ、データ駆動後に
+                        // 下げれば、遅延はウェイトステートで吸収
+                        // される。DTACK のサンプル (S4) に間に
+                        // 合わなければ従来のノーウエイト動作に
+                        // 戻るだけで悪化しない。メモリ/ACIA 経路は
+                        // DTACK 常時アサートのまま不変。
+                        dtack_high();
                         if (uds == 0) {
                             uint8_t r = 0;  // SLOT/CMD は書き込み専用、読みは 0
                             if (reg == 0u) {
@@ -718,6 +729,7 @@ void __time_critical_func(bus_emu(void)) {
                             data = (data & 0xFF00u) | r;
                         }
                         data_bus_set_output(uds, lds, data);
+                        dtack_low();  // FW k4: データ駆動後にウェイト解除
                         low = (low & ~DATA_MASK) | data;
                     } else {            //  WRITE TAPE
                         if (uds == 0) {
