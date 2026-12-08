@@ -1603,12 +1603,10 @@ static inline void sh_uud_feed(sh_uud_t *u, char ch,
         u->state = 1;
         return;
     case 1:  /* groups: 4 chars -> 3 bytes */
-        if (c == '\n') {  /* short line: resync at line start */
+        if (c == '\n' || c == '\r') {  /* short line: resync */
             u->state = 0;
             return;
         }
-        if (c == '\r')
-            return;
         u->grp[u->ng++] = (uint8_t)((c - ' ') & 63);
         if (u->ng == 4) {
             uint8_t b0 = (uint8_t)((u->grp[0] << 2) | (u->grp[1] >> 4));
@@ -1634,11 +1632,11 @@ static inline void sh_uud_feed(sh_uud_t *u, char ch,
         }
         return;
     case 2:  /* wait for end of line */
-        if (c == '\n')
+        if (c == '\n' || c == '\r')
             u->state = 0;
         return;
     default:  /* 3: skip line */
-        if (c == '\n')
+        if (c == '\n' || c == '\r')
             u->state = 0;
         return;
     }

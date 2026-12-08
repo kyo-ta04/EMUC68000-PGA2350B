@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08f"
+#define FW_REV "r28-2026-12-08g"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -1294,6 +1294,15 @@ static void build_prompt(char *buf, size_t cap) {
     }
 }
 
+// シェル生成の改行は CRLF。printf 経由は Pico stdio が CRLF 化するが
+// putchar_raw は素通しのため、改行を出す箇所ではここで明示する
+// (LF のみだと受信 CR 設定の端末でプロンプトが階段表示になる)。
+// TYPE のファイル内容素通しと PUNCH の printf 経路には適用しない。
+static void shell_newline(void) {
+    putchar_raw('\r');
+    putchar_raw('\n');
+}
+
 static void cmd_read_line(const char *prompt, char *buf, size_t cap) {
     if (!shell_le_ready) {
         sh_le_init(&shell_le);
@@ -1313,7 +1322,7 @@ static void cmd_read_line(const char *prompt, char *buf, size_t cap) {
             }
             stdio_flush();
         } else if (r == SH_LE_ACCEPT) {
-            putchar_raw('\n');
+            shell_newline();
             stdio_flush();
             size_t n = shell_le.len > 0 ? (size_t)shell_le.len : 0;
             if (n >= cap) {
@@ -1406,7 +1415,7 @@ static bool confirm_delete(const char *disp) {
     if (ch >= 0x20 && ch < 0x7F) {
         putchar_raw(ch);
     }
-    putchar_raw('\n');
+    shell_newline();
     stdio_flush();
     return ch == 'Y' || ch == 'y';
 }
@@ -1633,7 +1642,11 @@ static void cmd_load(int slot, const char *name) {
     }
     printf("header: <count-dec> <sum-hex> [name], then uuencode data\n> ");
     stdio_flush();
-    cmd_read_line("> ", line, sizeof line);
+    // CRLF 送信では LOAD 行の CR で確定した余り LF が空行として
+    // 届くため、ヘッダ前の空行は読み飛ばす。
+    do {
+        cmd_read_line("> ", line, sizeof line);
+    } while (line[0] == '\0');
     char *end = NULL;
     unsigned long count = strtoul(line, &end, 10);
     if (end == line) {
@@ -2044,7 +2057,7 @@ static bool verb_type(const char *arg) {
     }
     stdio_flush();
     if (ctrlc) {
-        putchar_raw('\n');
+        shell_newline();
         stdio_flush();
     }
     return false;
