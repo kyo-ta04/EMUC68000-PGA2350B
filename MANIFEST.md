@@ -1,5 +1,40 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-08 R2.8 最終収録追加（FW r28-2026-12-08j）
+
+R2.8 クローズ後の収録追加。目録データのみの変更で、
+イメージ（rd-c/rvm）はバイト不変。R2.8a は将来の
+バグ修正段として予約する。
+
+- B: 目録に ASCIIART.BAS（314 B / D05D）を追加
+  （10 件 220837 B → 11 件 221151 B）。スロット
+  割り当ては ASCIIART.UNT（12）の直後が
+  ASCIIART.BAS（13）となり、以降の目録ファイルは
+  1 スロットずつ後ろへずれる（SCOPY.BAS は 18）。
+- ASCIIART.BAS は ASCIIART.UNT の MBC1 バイトコード
+  から復元したソース（redesign/rvm/asciiart.bas）。
+  bcomp.py 再コンパイルが UNT とバイト一致
+  （321/A63D、cmp equal）することで証明。生成ピンに
+  asciiart.bas 314/D05D を追加し、目録ソースと
+  出荷ユニットの乖離を生成時に止める。
+- ピン：rd-c 30122 / 65450、rvm 32738 / 62838
+  （F576）とも不変。COM ペイロード・UNT トレーラは
+  gen の再抽出検証で全件一致。
+- 検証（軽量確認のみ、重い確認はバッチへ）：build
+  ゲート判定流用 PASS、asciiart ゲート実走 PASS
+  （新 emu ハッシュ 5a7f0495）、ホストテスト
+  1617 ok 全 PASS（目録件数・スロット番号の期待値
+  更新＋COMPILE B:ASCIIART.BAS 確認追加）、sim
+  プローブ（LOAD "B:ASCIIART.BAS"→RUN の絵が
+  ゴールデン一致、実機コンパイラ BCOMP.BAS 経由の
+  コンパイル結果が ASCIIART.UNT とバイト一致）、
+  sim make test R1/R2/R3 全 PASS（R2 フィクスチャは
+  スロット 8–18 に再生成）。emu 依存 12 ゲートの
+  再走は次のまとめた確認へ回す。
+- §8 実機は FW i・目録 10 件で実施済み。FW j は
+  スポット確認対象（起動ピン照合と DIR B: 11 件、
+  BASIC から LOAD "B:ASCIIART.BAS" して RUN）。
+
 ## 更新 2026-12-08 R2.8 §8 修正バッチ（FW r28-2026-12-08i）
 
 §8 実機で判明した4件の修正（OPS RULE ①'、実機

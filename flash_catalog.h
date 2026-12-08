@@ -2,7 +2,7 @@
 #define FLASH_CATALOG_H
 #include <stdint.h>
 #define FLASH_CATALOG_MAX 32u
-#define FLASH_CATALOG_COUNT 10u
+#define FLASH_CATALOG_COUNT 11u
 #define FC_TYPE_DAT 0u
 #define FC_TYPE_BAS 1u
 #define FC_TYPE_UNT 2u
