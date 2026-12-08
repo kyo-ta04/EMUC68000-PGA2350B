@@ -66,7 +66,7 @@
 #define DUMP_MAX    500
 // #define MC68K_CLK   1000000u  // Kyo bench setting: 1 MHz (Rev1.1 tree matches)
 // #define MC68K_CLK   5000000u  // 5 MHz: tape DATA reads miss on shell firmware
-#define MC68K_CLK   4000000u  // operating clock 4 MHz (Kyo decision 2026-12-05)
+#define MC68K_CLK   3000000u  // operating clock 3 MHz (Kyo decision 2026-12-08: 4 MHz catalog DATA reads garble under no-wait DTACK; DTACK plan shelved, see redesign-r28-dtack-plan-2026-12-08.md)
 #define CLK_BOOT_HZ 100000u
 
 // イメージ選択はシェルの E/M/R/V コマンド (R2.6b、純プロンプト制)。
@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08j"
+#define FW_REV "r28-2026-12-08l"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
