@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08k2"
+#define FW_REV "r28-2026-12-08k"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -535,11 +535,9 @@ static inline uint8_t tape_status(void) {
 // フィル遅延が 4 MHz でサンプル時点を外して 8 バイトに
 // 1 バイト化ける実機不良が出た (3 MHz では正常)。8 バイト
 // ラインを SRAM に写して返せば、フィル遅延を払うのはライン
-// 先頭の読みだけになる (先頭読みのフィルは従来も間に合って
-// いた)。アイドル周期での先読みは FW k で試したが、ポーリング
-// 周期を伸ばして次のバスサービスの開始を遅らせ、命令フェッチ
-// が化けてハングしたため FW k2 で撤去した。キーは絶対 FLASH
-// アドレスで、目録は
+// 先頭の読みだけになる。さらに bus_emu のアイドル周期で
+// 次ラインを先読みし (cat_prefetch)、フィル遅延そのものを
+// サービス経路から外す。キーは絶対 FLASH アドレスで、目録は
 // 不変なのでスロット切替・巻き戻しでも古い行は返らない
 // (念のため select/rewind でも無効化する)。ライン末尾が
 // ファイル終端を超えて読む分は FLASH 上の後続バイトで、
@@ -552,6 +550,25 @@ static uintptr_t cat_line_base = UINTPTR_MAX;  // cat_line[0] の FLASH アド�
 static inline void cat_line_fill(uintptr_t base) {
     memcpy(cat_line, (const void *)(uintptr_t)base, 8);
     cat_line_base = base;
+}
+
+// 選択中スロットの RP が指す目録バイトのラインを先読みする。
+// bus_emu のアイドル周期 (制御信号不変) からのみ呼ぶ。最大で
+// 8 バイト memcpy 1 回、既に保持していれば何もしない。
+static inline void cat_prefetch(void) {
+    if (!tape_is_flash()) {
+        return;
+    }
+    uint32_t rp = tape_rp[tape_slot];
+    if (rp >= tape_wp[tape_slot]) {
+        return;
+    }
+    uintptr_t addr =
+        (uintptr_t)flash_catalog[tape_slot - TAPE_PSRAM_SLOTS].data + rp;
+    uintptr_t base = addr & ~(uintptr_t)7u;
+    if (base != cat_line_base) {
+        cat_line_fill(base);
+    }
 }
 
 static inline uint8_t tape_read_data(void) {
@@ -834,11 +851,12 @@ void __time_critical_func(bus_emu(void)) {
                 data_bus_set_input();
             }
             prev = s;
+        } else {
+            // アイドル周期: 目録 DATA 読みの次ラインを先読みし、
+            // XIP フィル遅延をサービス経路から外す (FW k)。
+            // サービス経路 (s != prev) には命令を足さない。
+            cat_prefetch();
         }
-        // アイドル周期に仕事を足さないこと (FW k2): ポーリング
-        // 周期が伸びると次のバスサービスの開始が遅れ、DTACK
-        // ウェイトなしの 4 MHz では命令フェッチが化ける
-        // (FW k の先読みで実機ハングを踏んだ)。
         if (exit_flag) {
             break;  // exit on Ctrl-\ from UART
         }
