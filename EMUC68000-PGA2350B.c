@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08k"
+#define FW_REV "r28-2026-12-08j"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -528,70 +528,16 @@ static inline uint8_t tape_status(void) {
     return r;
 }
 
-// 目録帯 DATA 読みの SRAM ラインキャッシュ (FW k、2026-12-08)。
-// DTACK は常時アサート (ウェイトなし) のため、バス周期内の
-// サービスは 68K のサンプル時点までにデータを駆動しなければ
-// ならない。目録データは XIP FLASH 上にあり、キャッシュミスの
-// フィル遅延が 4 MHz でサンプル時点を外して 8 バイトに
-// 1 バイト化ける実機不良が出た (3 MHz では正常)。8 バイト
-// ラインを SRAM に写して返せば、フィル遅延を払うのはライン
-// 先頭の読みだけになる。さらに bus_emu のアイドル周期で
-// 次ラインを先読みし (cat_prefetch)、フィル遅延そのものを
-// サービス経路から外す。キーは絶対 FLASH アドレスで、目録は
-// 不変なのでスロット切替・巻き戻しでも古い行は返らない
-// (念のため select/rewind でも無効化する)。ライン末尾が
-// ファイル終端を超えて読む分は FLASH 上の後続バイトで、
-// EOF 判定が先に効くため返されることはない。
-static uint8_t cat_line[8];
-// ホストテスト (64 ビット) でもポインタを切り捨てないため
-// uintptr_t で持つ (ターゲットでは uint32_t と同幅)。
-static uintptr_t cat_line_base = UINTPTR_MAX;  // cat_line[0] の FLASH アドレス
-
-static inline void cat_line_fill(uintptr_t base) {
-    memcpy(cat_line, (const void *)(uintptr_t)base, 8);
-    cat_line_base = base;
-}
-
-// 選択中スロットの RP が指す目録バイトのラインを先読みする。
-// bus_emu のアイドル周期 (制御信号不変) からのみ呼ぶ。最大で
-// 8 バイト memcpy 1 回、既に保持していれば何もしない。
-static inline void cat_prefetch(void) {
-    if (!tape_is_flash()) {
-        return;
-    }
-    uint32_t rp = tape_rp[tape_slot];
-    if (rp >= tape_wp[tape_slot]) {
-        return;
-    }
-    uintptr_t addr =
-        (uintptr_t)flash_catalog[tape_slot - TAPE_PSRAM_SLOTS].data + rp;
-    uintptr_t base = addr & ~(uintptr_t)7u;
-    if (base != cat_line_base) {
-        cat_line_fill(base);
-    }
-}
-
 static inline uint8_t tape_read_data(void) {
     if (tape_rp[tape_slot] >= tape_wp[tape_slot]) {
         return 0;  // D1: EOF は $00 を返し、RP は進めない
     }
-    uint8_t r;
-    if (tape_slot < TAPE_PSRAM_SLOTS) {
-        r = TAPE_PSRAM[tape_slot * TAPE_SIZE + tape_rp[tape_slot]];
-    } else {
-        // 目録帯は表引き1回でデータポインタを得る。tape_slot は
-        // tape_select で目録範囲内に限られ、範囲外スロットは
-        // tape_wp=0 で上の EOF 判定に落ちる。バイト自体は
-        // SRAM ラインキャッシュから返す (FW k)。
-        uintptr_t addr =
-            (uintptr_t)flash_catalog[tape_slot - TAPE_PSRAM_SLOTS].data +
-            tape_rp[tape_slot];
-        uintptr_t base = addr & ~(uintptr_t)7u;
-        if (base != cat_line_base) {
-            cat_line_fill(base);
-        }
-        r = cat_line[addr & 7u];
-    }
+    // 目録帯は表引き1回でデータポインタを得る。tape_slot は
+    // tape_select で目録範囲内に限られ、範囲外スロットは
+    // tape_wp=0 で上の EOF 判定に落ちる。
+    uint8_t r = tape_slot < TAPE_PSRAM_SLOTS
+        ? TAPE_PSRAM[tape_slot * TAPE_SIZE + tape_rp[tape_slot]]
+        : flash_catalog[tape_slot - TAPE_PSRAM_SLOTS].data[tape_rp[tape_slot]];
     tape_rp[tape_slot]++;
     return r;
 }
@@ -611,7 +557,6 @@ static inline void tape_select(uint8_t v) {
     // 有効範囲は PSRAM 0-7 と目録 8..8+FLASH_CATALOG_COUNT-1。
     if (v < TAPE_VALID_SLOTS) {
         tape_slot = v;   // D6: 選択では巻き戻さない (RP/WP はスロットごとに保持)
-        cat_line_base = UINTPTR_MAX;  // FW k: 念のためラインキャッシュ無効化
     } else {
         tape_error = true;  // D3: 範囲外はエラーを立て、選択は変えない
     }
@@ -621,7 +566,6 @@ static inline void tape_command(uint8_t v) {
     tape_error = false;  // D4: まずクリア
     if (v == 1u) {
         tape_rp[tape_slot] = 0;  // 巻き戻し
-        cat_line_base = UINTPTR_MAX;  // FW k: 念のためラインキャッシュ無効化
     } else if (v == 2u) {
         if (tape_is_flash()) {
             tape_error = true;  // FLASH は消せない
@@ -629,7 +573,6 @@ static inline void tape_command(uint8_t v) {
             tape_wp[tape_slot] = 0;  // 新規テープ
             tape_rp[tape_slot] = 0;
             slot_sum[tape_slot] = 0;
-            cat_line_base = UINTPTR_MAX;  // FW k: 同上
         }
     }
     // D5: 未定義 CMD は無視
@@ -851,11 +794,6 @@ void __time_critical_func(bus_emu(void)) {
                 data_bus_set_input();
             }
             prev = s;
-        } else {
-            // アイドル周期: 目録 DATA 読みの次ラインを先読みし、
-            // XIP フィル遅延をサービス経路から外す (FW k)。
-            // サービス経路 (s != prev) には命令を足さない。
-            cat_prefetch();
         }
         if (exit_flag) {
             break;  // exit on Ctrl-\ from UART
