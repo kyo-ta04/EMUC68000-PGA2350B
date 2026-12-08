@@ -1288,9 +1288,9 @@ static bool shell_le_ready = false;
 
 static void build_prompt(char *buf, size_t cap) {
     if (bench_face) {
-        snprintf(buf, cap, "%d> ", cur_slot);
+        snprintf(buf, cap, "%d>", cur_slot);
     } else {
-        snprintf(buf, cap, "%c> ", drive_char(cur_drive));
+        snprintf(buf, cap, "%c>", drive_char(cur_drive));
     }
 }
 
