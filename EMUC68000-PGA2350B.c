@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08h"
+#define FW_REV "r28-2026-12-08i"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -1494,6 +1494,46 @@ static bool resolve_read_or_report(const char *tok, int *idx_out) {
         return false;
     }
     return true;
+}
+
+// 読取解決 (文言なし)。拡張子補完の候補探し用 (R2.8 hw8)。
+static bool resolve_read_quiet(const char *tok, int *idx_out) {
+    sh_spec_t sp;
+    if (spec_drive_invalid(tok) || sh_has_wildcard(tok)) {
+        return false;
+    }
+    if (sh_parse_filespec(tok, (int)TAPE_PSRAM_SLOTS,
+                          (int)FLASH_CATALOG_COUNT, &sp) != SH_OK) {
+        return false;
+    }
+    int n = build_snapshot();
+    return sh_resolve_read(shell_snap, n, &sp, cur_drive,
+                           idx_out) == SH_OK;
+}
+
+// 拡張子なしトークンへ ext を付けた候補で読取解決する。
+// ドライブ接頭辞は残る (B:SCOPY -> B:SCOPY.BAS)。拡張子
+// あり・数値スロット形 (7 / 7:NAME) には付けない。
+static bool resolve_read_with_ext(const char *tok, const char *ext,
+                                  int *idx_out) {
+    const char *name = tok;
+    if (((name[0] >= 'A' && name[0] <= 'Z') ||
+         (name[0] >= 'a' && name[0] <= 'z')) && name[1] == ':') {
+        name += 2;
+    }
+    if (!*name || strchr(name, '.') != NULL ||
+        strchr(name, ':') != NULL ||
+        (name[0] >= '0' && name[0] <= '9')) {
+        return false;
+    }
+    char cand[SH_NAME_MAX + 8];
+    size_t tl = strlen(tok), el = strlen(ext);
+    if (tl + el >= sizeof cand) {
+        return false;
+    }
+    memcpy(cand, tok, tl);
+    memcpy(cand + tl, ext, el + 1);
+    return resolve_read_quiet(cand, idx_out);
 }
 
 // B: 目録 COM の旧単キー (S 表示のキー文字用)。
@@ -3010,8 +3050,17 @@ static bool verb_run(const char *arg) {
         return false;
     }
     int idx;
-    if (!resolve_read_or_report(tok, &idx)) {
-        return false;
+    // 拡張子なしは裸名探索順 (.COM -> .UNT -> .BAS) で補う
+    // (R2.8 hw8: RUN TEST が TEST.UNT 存在下で File not
+    // found になった実機指摘)。検証失敗は下の分類で
+    // Bad command になる (裸名起動と統一)。
+    if (!resolve_read_quiet(tok, &idx) &&
+        !resolve_read_with_ext(tok, ".COM", &idx) &&
+        !resolve_read_with_ext(tok, ".UNT", &idx) &&
+        !resolve_read_with_ext(tok, ".BAS", &idx)) {
+        if (!resolve_read_or_report(tok, &idx)) {
+            return false;
+        }
     }
     int kind = SH_LAUNCH_NONE, vcode = 0;
     uint32_t off = 0, plen = 0;
@@ -3156,8 +3205,13 @@ static bool verb_compile_build(const char *arg, bool build) {
         verbose = va.sw_v;
     }
     int sidx;
-    if (!resolve_read_or_report(src_tok, &sidx)) {
-        return false;
+    // 拡張子なしの src は .BAS を補う (R2.8 hw8: BUILD HELLO
+    // が File not found になった実機指摘)。明示拡張子はそのまま。
+    if (!resolve_read_quiet(src_tok, &sidx) &&
+        !resolve_read_with_ext(src_tok, ".BAS", &sidx)) {
+        if (!resolve_read_or_report(src_tok, &sidx)) {
+            return false;
+        }
     }
     sh_file_t srcf = shell_snap[sidx];  // 以後の snapshot 再構築に備える
     int n = build_snapshot();
