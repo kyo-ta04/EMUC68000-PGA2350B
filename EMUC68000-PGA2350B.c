@@ -366,7 +366,7 @@ static alarm_id_t reset_alarm_id = -1;  // shell: 再走時のキャンセル用
 
 // Firmware revision tag. Bump on every firmware change; printed at
 // boot so a screenshot identifies the exact firmware build.
-#define FW_REV "r28-2026-12-08l"
+#define FW_REV "r28-2026-12-09a"
 #define TAPE_SIZE   0x100000u   // PSRAM 1 スロット = 1MB
 #define TAPE_PSRAM  ((volatile uint8_t *)0x15000000u)  // QMI CS1 キャッシュなしウィンドウ
 
@@ -1913,8 +1913,8 @@ static void emit_single_dir(const sh_file_t *f, page_ctx_t *pc) {
     emit_paged_line(line, pc);
     emit_paged_line("", pc);
     sh_display_name(f, dn);
-    snprintf(line, sizeof line, "%-17s%7lu %04X", dn,
-             (unsigned long)f->len, (unsigned)f->sum);
+    snprintf(line, sizeof line, "%-17s%7lu %04X (%d)", dn,
+             (unsigned long)f->len, (unsigned)f->sum, (int)f->slot);
     emit_paged_line(line, pc);
     if (d == SH_DRIVE_A) {
         int free_slots = 0;
