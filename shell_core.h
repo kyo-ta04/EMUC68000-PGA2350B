@@ -1301,7 +1301,7 @@ static inline bool sh_compile_dst_name(const char *src_display,
  *   " Volume in drive A is PSRAM" / "... B is FLASH"
  *   " Directory of A:\" (or B:\)
  *   "" (blank line)
- *   file lines "%-17s%7lu %04X (%d)" (slot in parens) over
+ *   file lines "%-17s%7lu %04X %d" (bare slot number) over
  *   display names, skipping
  *   empty slots and hidden rows
  *   "        %d file(s)" (+ "      %d slot(s) free" on A:,
@@ -1469,7 +1469,7 @@ static inline int sh_format_dir(const sh_file_t *f, int n,
                                            pattern_mode))
                         continue;
                     sh_display_name(&f[i], disp);
-                    snprintf(line, sizeof(line), "%-17s%7lu %04X (%d)",
+                    snprintf(line, sizeof(line), "%-17s%7lu %04X %d",
                              disp, (unsigned long)f[i].len,
                              (unsigned)f[i].sum, (int)f[i].slot);
                     emit(line, ctx);
