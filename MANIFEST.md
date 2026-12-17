@@ -1,5 +1,34 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-17 R2.9 2ndリデザイン像取り込み（FW r29-2026-12-17a）
+
+MS-BASIC 68K R2.9（仮想ZP廃止A5相対・VM PC A3、FP境界、
+R1値スタックFAC像、R3 FAC/ARGレジスタ形配置）の像を
+収録。ファーム側コード変更は FW_REV と像・目録再生成
+のみ（bus_emu・シェルは 11b のまま。EhBASIC 不変）。
+
+- ピン：rd-c 30122 / 64135（FA87）、rvm 32764 / 16187
+  （3F3B）。BASIC.COM ファイル 30138 / 32201（7DC9）、
+  RVM.COM ファイル 32780 / 718（02CE）。目録 11 件
+  221177 B（+26 B）。slot7 unit 321/A63D 不変。
+- FW r28-2026-12-11b以降、コンパイル版INPUT後半と
+  MKI$がrvm配置重なり（fileio末尾がhi ORGを136B
+  上書き）で壊れていた。R2.9像で修正済み。あわせて
+  VM SGNが正数で−1を返す既存バグを修正。
+- USR ABIは破壊的変更（shimなし）：FAC新配置
+  （+0..+3仮数long、+4指数、+5 FACOV、+6符号）。
+  旧配置前提のユーザ機械語ルーチンは互換でない。
+- IF/WHILEの文字列条件は常に偽（?TMにしない仕様）。
+- 意味論・unit形式・BCOMPは不変。ASCIIART UNIT
+  321/A63D不変。ASCIIARTサイクル RVM 391.5M /
+  interp 841.0M。
+- 生成：firmware-cmdmode/gen_redesign_images.py
+  --rev "R2.9 2026-12-17"、自己検証（再抽出バイト
+  一致・COMペイロード照合・sum再計算）PASS。
+  リンク適合は未証明（手元にarm gcc/pico-sdkなし。
+  Kyoビルド時に.mapのflash_catalog含む.rodataと
+  SRAM .data/.bss合計を確認すること）。旧uf2保持。
+
 ## 更新 2026-12-11 改行許容 CR/LF/CRLF（FW r28-2026-12-11b）
 
 Tera Term 送信の改行コード（CR / LF / CRLF）全許容
