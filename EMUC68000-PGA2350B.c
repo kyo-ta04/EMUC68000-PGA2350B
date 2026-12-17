@@ -832,7 +832,7 @@ static void reset_off(void);
 // --- UART Task (Core 0) ---
 //
 void uart_task(void) {
-    printf("task UART start - Core0\n\n");
+    // printf("task UART start - Core0\n\n");
     while (true) {
         if (exit_flag) {
             break;  // SYSTEM 命令 (SYSCTL) による退出
@@ -867,8 +867,8 @@ void uart_task(void) {
 
 
 static void reset_off(void) {
-    printf("RESET-OFF\n");
-    printf("MC68K_CLK = %.3fkHz..\n", MC68K_CLK / 1000.0);
+//    printf("RESET-OFF\n");
+//    printf("MC68K_CLK = %.3fkHz..\n", MC68K_CLK / 1000.0);
     clk_set_hz(MC68K_CLK);
     sleep_ms(1);
     gpio_put(PIN_RESET, 1);
@@ -3502,10 +3502,10 @@ static void rerun_current(void) {
     } else {
         printf("Run %s (already in memory)\n", current_image->name);
     }
-    printf("RESET-ON\n");
+   // printf("RESET-ON\n");
     gpio_put(PIN_RESET, 0);
     sleep_ms(1);
-    printf("ROMエミュレータ起動 - Core1\n");
+   // printf("ROM emulator startup - Core1\n");
     clk_start();
     multicore_reset_core1();
     multicore_launch_core1(bus_emu);
@@ -3576,7 +3576,11 @@ int main(void) {
     printf("ACIAD: %06X, ACIAC: %06X\n", ACIAD, ACIAC);
     printf("TAPED: %06X, TAPE: %u slots x %u Byte (PSRAM 0-7 + FLASH catalog %u files)\n", TAPE_BASE, TAPE_VALID_SLOTS, TAPE_SIZE, FLASH_CATALOG_COUNT);
     printf("MEMORY: %d Byte\n", MEMORY_SIZE);
-    printf("Start..\n");
+    printf("MEMORY: %d Byte\n", MEMORY_SIZE);
+    printf("MC68K_CLK: %.3fMHz, SYS: %.3fMHz\n", (unsigned long)MC68K_CLK / 1000000.0, (unsigned long)clock_get_hz(clk_sys) / 1000000.0);
+ //   printf("MC68K CLK: %.3fkHz\n", MC68K_CLK / 1000000.0);
+
+//    printf("Start..\n");
     printf("QMI M1_TIMING: %08X -> %08X (300 MHz rescale)\n",
            (unsigned)qmi_m1_before, (unsigned)qmi_m1_after);
     images_init();
@@ -3584,16 +3588,18 @@ int main(void) {
     // shell (R2.6b): 純プロンプト制。起動直後からシェルで、
     // イメージ起動は E/M/R/V/G コマンド。Ctrl-\ / SYSTEM 脱出の
     // たびにここへ戻り、Q を受けたときだけ従来のパークへ落ちる。
+
+    printf("Start..\n\n");
     for (;;) {
         if (reset_alarm_id >= 0) {
             cancel_alarm(reset_alarm_id);
             reset_alarm_id = -1;
         }
         reset_off_requested = false;
-        printf("RESET-ON\n");
+    //    printf("RESET-ON\n");
         gpio_put(PIN_RESET, 0);
         sleep_ms(500);
-        printf("CLK-OFF\n");
+    //    printf("CLK-OFF\n");
         clk_stop();
         if (!shell_loop()) {
             break;
