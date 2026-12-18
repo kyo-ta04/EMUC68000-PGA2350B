@@ -1,5 +1,36 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-18 R2.12a 潜在バグ修正像取り込み（FW r212a-2026-12-18a）
+
+- R2.12a 像へ差し替え。潜在バグ3件の修正（SUBBUF
+  ガード: 配列次元 16 以上 `?BS`／添字入れ子 9 段以上
+  `?OM`、無効スロット LOAD/OPEN `?FC`、SAVE 容量超過
+  切り捨て `?FC`＋名前登録取消）。通常プログラムの
+  意味論・トークン・unit 形式（MBC2）は不変。
+  FW_REV は R2.12 の r212-2026-12-18a に対し、段名
+  R2.12a をそのまま入れた r212a-2026-12-18a とした。
+- ピン：rd-c 30122 / 41184（A0E0）、rvm 32766 / 47913
+  （BB29）。BASIC.COM ファイル 30138 / 39057（9891）、
+  RVM.COM ファイル 32782 / 24285（5EDD）。BCOMP.BAS
+  46430/D4CF、BCOMP.UNT 31750/FFEE、ASCIIART.UNT
+  329/682B は不変。目録 11 件 221154 B（+14 B）。
+  DIR 表示はヘッダ込み全体、起動 IMAGES/バナーは
+  ペイロード pin（設計通り）。
+- 生成：firmware-cmdmode/gen_redesign_images.py
+  --rev "R2.12a 2026-12-18"、自己検証（再抽出バイト
+  一致・COMペイロード照合・sum再計算・MBC2
+  declared-length/trailer）PASS。ホストテスト全 PASS
+  （com_verify / catalog / shell_integration 291 /
+  shell_core 1154 / aux_regs 47。軽検証。リンク適合の
+  証拠にはしない）。
+- SRAM 見込み：像・目録は flash 側 const で目録
+  +14 B、FW_REV 文字列 +1 B、SRAM 常駐配列の
+  追加・変更なし。ただし padding 込みセクション合計は
+  .map 実測が正で、**リンク未証明**（Kyo ビルド時に
+  flash_catalog 含む .rodata と SRAM .data/.bss 合計を
+  確認すること）。旧 uf2・スクリーンショット保持、
+  新規 uf2 は Kyo ビルド時に追加。
+
 ## 更新 2026-12-18 R2.12 整理段像取り込み（FW r212-2026-12-18a）
 
 - R2.12 像へ差し替え。整理段（FOR/WHILE フレーム・
