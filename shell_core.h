@@ -825,7 +825,7 @@ static inline int sh_resolve_write(const sh_file_t *f, int n,
 
 /*
  * RVM_LOAD-compatible UNIT check: at least 36 bytes, BSD-sum
- * trailer over all but the last 2 bytes, MBC1 magic, declared
+ * trailer over all but the last 2 bytes, MBC2 magic, declared
  * length (BE32 at +8) == len - 2, payload within the 98304-byte
  * unit arena.  Returns 0, else a reason code:
  * 1 short, 2 trailer, 3 magic, 4 declared length, 5 arena.
@@ -839,7 +839,7 @@ static inline int sh_unt_verify(const uint8_t *d, uint32_t len)
                          (uint16_t)d[len - 1]);
     if (com_bsd_sum(d, len - 2u) != trailer)
         return 2;
-    if (memcmp(d, "MBC1", 4) != 0)
+    if (memcmp(d, "MBC2", 4) != 0)
         return 3;
     if (com_be32(d + 8) != len - 2u)
         return 4;
@@ -863,7 +863,7 @@ static inline int sh_unt_verify(const uint8_t *d, uint32_t len)
  * verify_on=false is the VERIFY OFF escape hatch: COM files
  * with an M68K header load their payload, other COM files of
  * 8+ bytes load raw at offset 0; UNT files load unchecked.
- * Extensionless files are sniffed (MBC1 -> UNT, M68K -> COM,
+ * Extensionless files are sniffed (MBC2 -> UNT, M68K -> COM,
  * else raw COM when 8+ bytes).  A NULL data pointer with
  * len > 0 cannot be judged and yields SH_ERR_VERIFY.
  */
@@ -951,7 +951,7 @@ static inline int sh_classify_launch(const sh_file_t *f, bool verify_on,
                 off = 0;
                 plen = f->len;
                 rc = SH_OK;
-            } else if (sh__has_magic(f, "MBC1")) {
+            } else if (sh__has_magic(f, "MBC2")) {
                 vcode = uv;
                 rc = SH_ERR_VERIFY;
             } else {
@@ -969,7 +969,7 @@ static inline int sh_classify_launch(const sh_file_t *f, bool verify_on,
                     rc = SH_ERR_BADCMD;
                 }
             }
-        } else if (sh__has_magic(f, "MBC1")) {
+        } else if (sh__has_magic(f, "MBC2")) {
             kind = SH_LAUNCH_UNT;
             off = 0;
             plen = f->len;
@@ -1178,7 +1178,7 @@ typedef enum {
  * Judge an AUTO return.  stat is the RVMSTAT value left by the
  * run (0 normal END, 1 load failure, 2 abnormal stop; the shell
  * presets 2 before launch).  verify_ok is the caller's slot7
- * verdict after a compile run: sh_unt_verify(slot7) == 0 (MBC1
+ * verdict after a compile run: sh_unt_verify(slot7) == 0 (MBC2
  * + declared length + BSD trailer).  Compile verification runs
  * always, independent of the VERIFY ON/OFF setting.  build is
  * true when the COMPILE was issued as BUILD.

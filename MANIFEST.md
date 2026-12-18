@@ -1,5 +1,41 @@
 # 受け渡しマニフェスト — イメージ世代判別対応（2026-12-05）
 
+## 更新 2026-12-18 R2.12 整理段像取り込み（FW r212-2026-12-18a）
+
+- R2.12 像へ差し替え。整理段（FOR/WHILE フレーム・
+  一時記述子・TEMPF/RNDX の FAC 像整形、GOSUB marker
+  廃止、FAC 文字列像化）に加え、**文字列 255 文字
+  上限を撤廃（上限 65,535 文字、意味論変更）**し、
+  **unit 形式を MBC1 → MBC2 へ変更した。旧 unit は
+  無効で LOAD ERROR になるため、既存 unit は全て
+  再生成が必要**（目録内 BCOMP.UNT / ASCIIART.UNT は
+  MBC2 版に差し替え済み）。LBLTAB/FNTABV の重なり
+  解消、トークン $FE 拡張接頭予約宣言。MKF$/CVF は
+  packed 5B 形式を維持。1 行 255 字仕様は維持。
+- シェル側の unit magic 判定（sh_unt_verify /
+  sh_classify_launch、COMPILE 成功検証）を MBC1 →
+  MBC2 へ更新。スロット内の旧 MBC1 unit は分類・検証
+  とも対象外になる（再生成必須の案内どおり）。
+- ピン：rd-c 30122 / 49501（C15D）、rvm 32752 / 6729
+  （1A49）。BASIC.COM ファイル 30138 / 53975（D2D7）、
+  RVM.COM ファイル 32768 / 17888（45E0）。BCOMP.BAS
+  46430/D4CF、BCOMP.UNT 31750/FFEE、ASCIIART.UNT
+  329/682B。目録 11 件 221140 B（−19 B）。DIR 表示は
+  ヘッダ込み全体、起動 IMAGES/バナーはペイロード pin
+  （設計通り）。
+- 生成：firmware-cmdmode/gen_redesign_images.py
+  --rev "R2.12 2026-12-18"、自己検証（再抽出バイト
+  一致・COMペイロード照合・sum再計算・MBC2
+  declared-length/trailer）PASS。ホストテスト全 PASS
+  （軽検証。リンク適合の証拠にはしない）。
+- SRAM 見込み：像・目録は flash 側 const で目録
+  −19 B、FW_REV 文字列同長、シェル magic 文字列同長、
+  SRAM 常駐配列の追加・変更なし。ただし padding 込み
+  セクション合計は .map 実測が正で、**リンク未証明**
+  （Kyo ビルド時に flash_catalog 含む .rodata と
+  SRAM .data/.bss 合計を確認すること）。旧 uf2・
+  スクリーンショット保持、新規 uf2 は Kyo ビルド時に追加。
+
 ## 更新 2026-12-17 R2.10 整理段像取り込み（FW r210-2026-12-17a）
 
 - R2.10「整理段」像へ差し替え。エラー入口表化、
