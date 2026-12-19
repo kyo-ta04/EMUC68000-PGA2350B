@@ -3,8 +3,15 @@ build*/
 .cache/*
 .agents/
 
-# VS Code settings
-.vscode/
+# VS Code settings (Pico extension project files are tracked;
+# they contain only ${userHome}/${env:...} relative paths)
+.vscode/*
+!.vscode/c_cpp_properties.json
+!.vscode/cmake-kits.json
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/settings.json
+!.vscode/tasks.json
 
 # Compiled files
 #*.uf2
