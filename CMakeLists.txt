@@ -60,6 +60,7 @@ target_link_libraries(EMUC68000-PGA2350B
         hardware_pwm
         hardware_clocks
         hardware_vreg
+        hardware_psram
         )
 
 pico_add_extra_outputs(EMUC68000-PGA2350B)

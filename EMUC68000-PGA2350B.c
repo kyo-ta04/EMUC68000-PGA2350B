@@ -18,6 +18,7 @@
 #include "hardware/clocks.h"
 #include "hardware/pwm.h"
 #include "hardware/structs/sio.h"
+#include "hardware/structs/qmi.h"  // bench E1: QMI M1_TIMING rescale (from current FW)
 #include "hardware/vreg.h"
 #include "pico/stdio_usb.h"
 #include "pico/stdlib.h"
@@ -479,7 +480,32 @@ static void dump_trace(void) {
 int main(void) {
     vreg_set_voltage(VREG_VOLTAGE_1_30);
     sleep_ms(10);
+    uint32_t qmi_m1_before = 0, qmi_m1_after = 0;
     set_sys_clock_khz(300000, true);
+    // bench E1 transplant from current FW: hardware_psram auto-init
+    // computed QMI M1_TIMING at the 150 MHz boot clock. Doubling
+    // clk_sys means doubling each sys-clock-denominated field to
+    // keep the proven waveform: CLKDIV 2->4 (SCK stays 75 MHz),
+    // RXDELAY 2->4, MIN_DESELECT 2->4, MAX_SELECT 18->36.
+    // Expected: M1_TIMING 0x60242202 -> 0x60484404.
+    {
+        uint32_t m1 = qmi_hw->m[1].timing;
+        qmi_m1_before = m1;
+        uint32_t m1n = m1 & ~(QMI_M1_TIMING_CLKDIV_BITS | QMI_M1_TIMING_RXDELAY_BITS
+                            | QMI_M1_TIMING_MIN_DESELECT_BITS | QMI_M1_TIMING_MAX_SELECT_BITS);
+        m1n |= (((m1 & QMI_M1_TIMING_CLKDIV_BITS) >> QMI_M1_TIMING_CLKDIV_LSB) * 2)
+               << QMI_M1_TIMING_CLKDIV_LSB;
+        m1n |= (((m1 & QMI_M1_TIMING_RXDELAY_BITS) >> QMI_M1_TIMING_RXDELAY_LSB) * 2)
+               << QMI_M1_TIMING_RXDELAY_LSB;
+        m1n |= (((m1 & QMI_M1_TIMING_MIN_DESELECT_BITS) >> QMI_M1_TIMING_MIN_DESELECT_LSB) * 2)
+               << QMI_M1_TIMING_MIN_DESELECT_LSB;
+        m1n |= (((m1 & QMI_M1_TIMING_MAX_SELECT_BITS) >> QMI_M1_TIMING_MAX_SELECT_LSB) * 2)
+               << QMI_M1_TIMING_MAX_SELECT_LSB;
+        qmi_hw->m[1].timing = m1n;
+        qmi_m1_after = m1n;
+        volatile uint8_t dummy = *(volatile uint8_t *)0x15000000u;
+        (void)dummy;
+    }
 
     stdio_init_all();
 
@@ -502,7 +528,8 @@ int main(void) {
         sleep_ms(10);
     }
 
-    printf("EMUC68000-PGA2350B Rev0.0\n");
+    printf("EMUC68000-PGA2350B Rev0.0 bench-psram E1 (base b0b65a0)\n");
+    printf("QMI M1_TIMING: %08X -> %08X (300 MHz rescale)\n", (unsigned)qmi_m1_before, (unsigned)qmi_m1_after);
     printf("ACIAD: %06X, ACIAC: %06X\n", ACIAD, ACIAC);
     printf("MEMORY: %d Byte\n", MEMORY_SIZE);
     printf("Start..\n");
