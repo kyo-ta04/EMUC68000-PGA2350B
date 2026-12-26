@@ -8,7 +8,7 @@
 //   GPIO 41     UDS#     in (pull-up)
 //   GPIO 42     R/W#     in (pull-up)  H=Read L=Write
 //   GPIO 43     AS#      in (pull-up)
-//   GPIO 44     DTACK#   out, 常時 L (アサート)
+//   GPIO 44     DTACK#   out, アイドル H / サービス完了後 L (ハンドシェイク)
 //   GPIO 45     RESET#   out, 起動時 L
 //   GPIO 46     CLK      PWM, 50%
 
@@ -287,9 +287,12 @@ __force_inline static void read_all_gpio(uint32_t *low, uint32_t *high) {
     *high = sio_hw->gpio_hi_in;
 }
 
-// DTACK direct SIO control (for speed in busemu)
-static inline void dtack_low(void)  { sio_hw->gpio_out = sio_hw->gpio_out & ~DTACK_MASK; }  // assert (active low)
-static inline void dtack_high(void) { sio_hw->gpio_out = sio_hw->gpio_out |  DTACK_MASK; }  // deassert (high)
+// DTACK direct SIO control (for speed in bus_emu)
+// GPIO44 は上位バンク。原子 SET/CLR エイリアスへ単独ストアする。
+// 旧ヘルパーは gpio_out (GPIO0-31) を RMW しており DTACK を
+// 動かさない潜在バグだったため差し替え (2026-12-26 プラン §0)。
+static inline void dtack_low(void)  { sio_hw->gpio_hi_clr = DTACK_MASK; }  // assert (active low)
+static inline void dtack_high(void) { sio_hw->gpio_hi_set = DTACK_MASK; }  // deassert (high)
 
 
 // 通信専用のコア0,1で共有するUART通信のためのグローバル変数
@@ -302,115 +305,87 @@ static volatile bool reset_off_requested = false;
 
 
 void __time_critical_func(bus_emu(void)) {
-    uart_tx_data = 0;      // 送信データ初期化
-    uart_rx_data = 0;      // 受信データ初期化
-    uart_tx_ready = true;  // 送信準備完了
-    uart_rx_ready = false; // 受信バッファは空
-    exit_flag = false;     // 終了フラグ初期化
+    uart_tx_data = 0;
+    uart_rx_data = 0;
+    uart_tx_ready = true;
+    uart_rx_ready = false;
+    exit_flag = false;
 
-    absolute_time_t start = get_absolute_time();
-    uint32_t prev = 0;
-
-    while (true) {
-        uint32_t low;
-        uint32_t high;
-        read_all_gpio(&low, &high);
-        uint32_t s = high & CTRL_MASK;
-
-        if (s != prev) {
-            uint32_t rw = high & RW_MASK;
-            uint32_t uds = high & UDS_MASK;
-            uint32_t lds = high & LDS_MASK;
-            if ((uds == 0) || (lds == 0)) {
-                uint32_t adrs = bus_address(high, low);
-                // uint16_t ad = (uint16_t)adrs; // 64KBメモリー領域は下位16bitでミラー
-                uint32_t ad = (adrs & MEMADRS_MASK); // 256KBメモリー領域は下位18bitでミラー
-                uint32_t data = low & DATA_MASK;
-                if (adrs != ACIA_BASE) {  // I/O は全アドレスで判定
-                // if (ad != ACIA_BASE) {  // I/O 16bit アドレスで判定
-                    if (rw) {           //  READ メモリー
-                        if (uds == 0) {
-                            data = (data & 0x00FFu) | ((uint32_t)memory[ad] << 8);
-                        }
-                        if (lds == 0) {
-                            data = (data & 0xFF00u) | memory[ad + 1u];
-                        }
-                        data_bus_set_output(uds, lds, data);
-                        low = (low & ~DATA_MASK) | data;
-                    } else {            //  WRITE メモリー
-                        if (uds == 0) {
-                            memory[ad] = (uint8_t)(data >> 8);
-                        }
-                        if (lds == 0) {
-                            memory[ad + 1u] = (uint8_t)(data & 0xFFu);
-                        }
-                    }
-                } else {    // I/O アクセス
-                    if (rw) { // READ ACIA
-                        // LDS: ACIAC ($E001) status TDRE RDRF. UDS: ACIAD ($E000)
-                        if (lds == 0) { // ACIC $E001
-                            uint8_t r = uart_rx_ready ? 0x01 : 0x00;  // RDRF
-                            r |= uart_tx_ready ? 0x02 : 0x00;         // TDRE
-                            data = (data & 0xFF00u) | r;
-                        }
-                        if (uds == 0) { // UDS: ACIAD ($E000) RX data
-                            uint32_t r = uart_rx_ready ? ((uint32_t)uart_rx_data << 8) : 0;
-                            uart_rx_ready = false;  // consume the char
-                            data = (data & 0x00FFu) | r;
-                        }
-                        data_bus_set_output(uds, lds, data);
-                        low = (low & ~DATA_MASK) | data;
-                    } else { // WRITE ACIA
-                        if (uds == 0) {
-                        // acia_output_usb(data);
-                            if (uart_tx_ready) {       // 送信可能な場合のみ送信データを格納
-                                uart_tx_data = (data >> 8);
-                                uart_tx_ready = false; // mark as busy
-                            }
-                        }
-                    }
-                }
-                if (false) {
-                    if (di < DUMP_MAX) {
-                        dump_high[di] = high;
-                        dump_low[di] = low;
-                        di++;
-                    }
-                }
-            } else {
-                data_bus_set_input();
-            }
-            prev = s;
-        }
-        if (exit_flag) {
-            break;  // exit on Ctrl-\ from UART
-        }
-        if (false) {
-            if (absolute_time_diff_us(start, get_absolute_time()) > 5000 * 1000) {
-                gpio_put(PIN_RESET, 0);
-                break;
-            }
-        }
-/*
-        if (!uart_tx_ready) {
-            acia_output_usb(uart_tx_data);
-            uart_tx_ready = true; // 送信完了（readyに戻す）
-        }
-        if (!uart_rx_ready) {
-            int ch = getchar_timeout_us(0);
-            if (ch >= 0) {
-                if (ch == 0x1C) { // Ctrl-\で終了
-                    break;
-                }
-                uart_rx_data = (uint8_t)ch;
-                uart_rx_ready = true;
-            }
-        }
-*/
+    // アイドル H で開始。DS 両 H へ同期してから最初のサイクルを受ける。
+    dtack_high();
+    data_bus_set_input();
+    while ((sio_hw->gpio_hi_in & DS_MASK) != DS_MASK) {
         tight_loop_contents();
     }
-}
 
+    while (!exit_flag) {
+        // --- DS 立下り待ち (UDS/LDS どちらか L) ---
+        uint32_t high;
+        do {
+            high = sio_hw->gpio_hi_in;
+        } while ((high & DS_MASK) == DS_MASK);
+        uint32_t low = sio_hw->gpio_in;
+
+        uint32_t rw  = high & RW_MASK;
+        uint32_t uds = high & UDS_MASK;
+        uint32_t lds = high & LDS_MASK;
+        uint32_t adrs = bus_address(high, low);
+        uint32_t data = low & DATA_MASK;
+
+        // --- アドレス先行デコード: メモリ直行、ACIA は後段 ---
+        if (adrs != ACIA_BASE) {              // メモリ (熱経路)
+            uint32_t ad = adrs & MEMADRS_MASK;
+            if (rw) {                          // READ
+                if (uds == 0) {
+                    data = (data & 0x00FFu) | ((uint32_t)memory[ad] << 8);
+                }
+                if (lds == 0) {
+                    data = (data & 0xFF00u) | memory[ad + 1u];
+                }
+                data_bus_set_output(uds, lds, data);
+            } else {                           // WRITE
+                if (uds == 0) {
+                    memory[ad] = (uint8_t)(data >> 8);
+                }
+                if (lds == 0) {
+                    memory[ad + 1u] = (uint8_t)(data & 0xFFu);
+                }
+            }
+        } else {                               // ACIA $80E000
+            if (rw) {                          // READ
+                if (lds == 0) {                // ACIAC status
+                    uint8_t r = uart_rx_ready ? 0x01 : 0x00;
+                    r |= uart_tx_ready ? 0x02 : 0x00;
+                    data = (data & 0xFF00u) | r;
+                }
+                if (uds == 0) {                // ACIAD RX data
+                    uint32_t r = uart_rx_ready ? ((uint32_t)uart_rx_data << 8) : 0;
+                    uart_rx_ready = false;     // consume
+                    data = (data & 0x00FFu) | r;
+                }
+                data_bus_set_output(uds, lds, data);
+            } else {                           // WRITE
+                if (uds == 0 && uart_tx_ready) {
+                    uart_tx_data = (uint8_t)(data >> 8);
+                    uart_tx_ready = false;
+                }
+            }
+        }
+
+        // --- サービス完了後に DTACK アサート ---
+        dtack_low();
+
+        // --- 解放: DS 両 H 待ち → DTACK H → バス解放 (最短経路) ---
+        while ((sio_hw->gpio_hi_in & DS_MASK) != DS_MASK) {
+            tight_loop_contents();
+        }
+        dtack_high();
+        data_bus_set_input();
+    }
+
+    dtack_high();
+    data_bus_set_input();
+}
 
 static void reset_off(void);
 
@@ -519,7 +494,7 @@ int main(void) {
     pin_input_pullup(PIN_UDS);
     pin_input_pullup(PIN_RW);
     pin_input_pullup(PIN_AS);
-    pin_output_low(PIN_DTACK);
+    pin_output_high(PIN_DTACK);  // DTACK アイドル H (ハンドシェイク)
     pin_output_low(PIN_RESET);
     clk_start();
 
@@ -528,7 +503,7 @@ int main(void) {
         sleep_ms(10);
     }
 
-    printf("EMUC68000-PGA2350B Rev0.0 bench-psram E1 (base b0b65a0)\n");
+    printf("EMUC68000-PGA2350B Rev0.0 bench-psram E1.5 dtack-hs (base b0b65a0)\n");
     printf("QMI M1_TIMING: %08X -> %08X (300 MHz rescale)\n", (unsigned)qmi_m1_before, (unsigned)qmi_m1_after);
     printf("ACIAD: %06X, ACIAC: %06X\n", ACIAD, ACIAC);
     printf("MEMORY: %d Byte\n", MEMORY_SIZE);
