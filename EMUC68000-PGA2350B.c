@@ -61,7 +61,8 @@
 #define MEMADRS_MASK 0x3FFFFu
 
 #define DUMP_MAX    500
-#define MC68K_CLK   5000000u  // デフォルト。起動時にキー選択可
+#define MC68K_CLK   5000000u  // デフォルト (無入力時)
+#define MC68K_CLK_CUSTOM 5357142u  // キー0: 端数はここを書き換える (例 300MHz/56=5.357MHz)
 #define CLK_BOOT_HZ 100000u
 
 // ACIA 経路の人工 wait (us)。0=なし。1000 で DTACK ウェイト吸収の判別実験。
@@ -320,34 +321,33 @@ static volatile bool __attribute__((section(".scratch_x"))) exit_flag = false;
 static volatile bool reset_off_requested = false;
 static uint32_t mc68k_clk_hz = MC68K_CLK;
 
-// 起動時クロック選択。sys 300MHz の整数分周になる周波数だけ並べる。
+// 起動時クロック選択。キー1-9 = 1-9MHz、キー0 = MC68K_CLK_CUSTOM。
 // 3 秒以内にキー入力が無ければデフォルト 5MHz。
+// sys 300MHz を割り切れない周波数は PWM top 切り捨てで実周波数がずれる
+// (例 7MHz -> top42 -> 実 7.143MHz)。表示は実周波数。
 static void select_clock(void) {
-    static const struct { char key; uint32_t hz; } menu[] = {
-        { '1', 3000000u },   // /100
-        { '2', 5000000u },   // /60 (default)
-        { '3', 5357142u },   // /56 = 5.357MHz
-        { '4', 5769230u },   // /52 = 5.769MHz
-        { '5', 6000000u },   // /50
-        { '6', 6250000u },   // /48
-        { '7', 7500000u },   // /40
-    };
-    printf("MC68K clock: [1]3.00 [2]5.00(default) [3]5.357 [4]5.769 [5]6.00 [6]6.25 [7]7.50 MHz\n");
+    printf("MC68K clock: [1]1 [2]2 [3]3 [4]4 [5]5(default) [6]6 [7]7 [8]8 [9]9 MHz, [0]custom %.3fMHz\n",
+           MC68K_CLK_CUSTOM / 1000000.0);
     printf("press key within 3s..\n");
     absolute_time_t deadline = make_timeout_time_ms(3000);
     while (!time_reached(deadline)) {
         int ch = getchar_timeout_us(100000);
         if (ch < 0) continue;
-        for (size_t i = 0; i < sizeof menu / sizeof menu[0]; i++) {
-            if (ch == menu[i].key) {
-                mc68k_clk_hz = menu[i].hz;
-                printf("selected %.3fMHz\n", mc68k_clk_hz / 1000000.0);
-                return;
-            }
+        if (ch >= '1' && ch <= '9') {
+            mc68k_clk_hz = (uint32_t)(ch - '0') * 1000000u;
+            break;
+        }
+        if (ch == '0') {
+            mc68k_clk_hz = MC68K_CLK_CUSTOM;
+            break;
         }
         if (ch == '\r' || ch == '\n') break;
     }
-    printf("default %.3fMHz\n", mc68k_clk_hz / 1000000.0);
+    uint32_t top = clock_get_hz(clk_sys) / mc68k_clk_hz;
+    printf("selected %.3fMHz (actual %.3fMHz, /%lu)\n",
+           mc68k_clk_hz / 1000000.0,
+           clock_get_hz(clk_sys) / (double)top / 1000000.0,
+           (unsigned long)top);
 }
 
 
