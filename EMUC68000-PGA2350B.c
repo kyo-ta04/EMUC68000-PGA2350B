@@ -61,6 +61,7 @@
 
 #define DUMP_MAX    500
 // #define MC68K_CLK   6000000u
+// #define MC68K_CLK   5770000u
 #define MC68K_CLK   5000000u
 // #define MC68K_CLK   3000000u
 // #define MC68K_CLK   1000000u
