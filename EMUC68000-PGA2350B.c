@@ -25,6 +25,7 @@
 #include "pico/multicore.h"
 #include "tusb.h" // TinyUSB
 #include "ehbasic.h"  // EhBASIC program image
+#include "msbasic.h"  // MS-BASIC 68K R2.13 rd-c image
 
 
 #define PIN_LDS   40u
@@ -60,16 +61,15 @@
 #define MEMADRS_MASK 0x3FFFFu
 
 #define DUMP_MAX    500
-// #define MC68K_CLK   6000000u
-// #define MC68K_CLK   5770000u
-#define MC68K_CLK   5000000u
-// #define MC68K_CLK   3000000u
-// #define MC68K_CLK   1000000u
+#define MC68K_CLK   5000000u  // デフォルト。起動時にキー選択可
 #define CLK_BOOT_HZ 100000u
 
-// 0 番地に載せるイメージ。1=test1, 2=test2, 3=test3, 4=test4
+// ACIA 経路の人工 wait (us)。0=なし。1000 で DTACK ウェイト吸収の判別実験。
+#define ACIA_WAIT_US 0
+
+// 0 番地に載せるイメージ。1=test1, 2=test2, 3=test3, 4=test4, 5=EhBASIC, 6=MS-BASIC R2.13 rd-c
 #ifndef TEST_SELECT
-#define TEST_SELECT 5
+#define TEST_SELECT 6
 #endif
 
 
@@ -185,6 +185,10 @@ static const uint8_t *selected_test(size_t *len, const char **name) {
         *len = ehbasic_size;
         *name = "EhBASIC";
         return EhBASIC;
+    case 6:
+        *len = msbasic_rd_c_size;
+        *name = "MS-BASIC 68K R2.13 rd-c (30122B/sum32370)";
+        return msbasic_rd_c;
     default:
         *len = sizeof test3;
         *name = "test3";
@@ -314,6 +318,37 @@ static volatile bool __attribute__((section(".scratch_x"))) uart_tx_ready; // �
 static volatile bool __attribute__((section(".scratch_x"))) uart_rx_ready; // 受信完了フラグ (true=Ready, false=Empty)
 static volatile bool __attribute__((section(".scratch_x"))) exit_flag = false;
 static volatile bool reset_off_requested = false;
+static uint32_t mc68k_clk_hz = MC68K_CLK;
+
+// 起動時クロック選択。sys 300MHz の整数分周になる周波数だけ並べる。
+// 3 秒以内にキー入力が無ければデフォルト 5MHz。
+static void select_clock(void) {
+    static const struct { char key; uint32_t hz; } menu[] = {
+        { '1', 3000000u },   // /100
+        { '2', 5000000u },   // /60 (default)
+        { '3', 5357142u },   // /56 = 5.357MHz
+        { '4', 5769230u },   // /52 = 5.769MHz
+        { '5', 6000000u },   // /50
+        { '6', 6250000u },   // /48
+        { '7', 7500000u },   // /40
+    };
+    printf("MC68K clock: [1]3.00 [2]5.00(default) [3]5.357 [4]5.769 [5]6.00 [6]6.25 [7]7.50 MHz\n");
+    printf("press key within 3s..\n");
+    absolute_time_t deadline = make_timeout_time_ms(3000);
+    while (!time_reached(deadline)) {
+        int ch = getchar_timeout_us(100000);
+        if (ch < 0) continue;
+        for (size_t i = 0; i < sizeof menu / sizeof menu[0]; i++) {
+            if (ch == menu[i].key) {
+                mc68k_clk_hz = menu[i].hz;
+                printf("selected %.3fMHz\n", mc68k_clk_hz / 1000000.0);
+                return;
+            }
+        }
+        if (ch == '\r' || ch == '\n') break;
+    }
+    printf("default %.3fMHz\n", mc68k_clk_hz / 1000000.0);
+}
 
 
 void __time_critical_func(bus_emu(void)) {
@@ -384,7 +419,9 @@ void __time_critical_func(bus_emu(void)) {
                     data = (data & 0x00FFu) | r;
                 }
                 data_bus_set_output(uds, lds, data);
-                sleep_us(1000);
+#if ACIA_WAIT_US
+                sleep_us(ACIA_WAIT_US);
+#endif
                 dtack_low();
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // 解放:DS両H待ち → バス解放
                 data_bus_set_input();
@@ -395,7 +432,9 @@ void __time_critical_func(bus_emu(void)) {
                     uart_tx_data = (uint8_t)(data >> 8);
                     uart_tx_ready = false;
                 }
-                sleep_us(1000);
+#if ACIA_WAIT_US
+                sleep_us(ACIA_WAIT_US);
+#endif
                 dtack_low();
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // DS両H待ち
                 dtack_high();
@@ -442,8 +481,8 @@ void uart_task(void) {
 
 static void reset_off(void) {
     printf("RESET-OFF\n");
-    printf("MC68K_CLK = %.3fkHz..\n", MC68K_CLK / 1000.0);
-    clk_set_hz(MC68K_CLK);
+    printf("MC68K_CLK = %.3fkHz..\n", mc68k_clk_hz / 1000.0);
+    clk_set_hz(mc68k_clk_hz);
     sleep_ms(1);
     gpio_put(PIN_RESET, 1);
 }
@@ -523,10 +562,11 @@ int main(void) {
         sleep_ms(10);
     }
 
-    printf("EMUC68000-PGA2350B Rev0.0 bench-psram E1.5 dtack-hs (base b0b65a0)\n");
+    printf("EMUC68000-PGA2350B Rev0.0 bench-psram E1.6 dtack-hs + MS-BASIC R2.13 (base b0b65a0)\n");
     printf("QMI M1_TIMING: %08X -> %08X (300 MHz rescale)\n", (unsigned)qmi_m1_before, (unsigned)qmi_m1_after);
     printf("ACIAD: %06X, ACIAC: %06X\n", ACIAD, ACIAC);
     printf("MEMORY: %d Byte\n", MEMORY_SIZE);
+    select_clock();
     printf("Start..\n");
     size_t test_len = 0;
     const char *test_name = "test3";
