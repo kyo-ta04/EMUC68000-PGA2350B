@@ -60,7 +60,10 @@
 #define MEMADRS_MASK 0x3FFFFu
 
 #define DUMP_MAX    500
-#define MC68K_CLK   6000000u
+// #define MC68K_CLK   6000000u
+#define MC68K_CLK   5000000u
+// #define MC68K_CLK   3000000u
+// #define MC68K_CLK   1000000u
 #define CLK_BOOT_HZ 100000u
 
 // 0 番地に載せるイメージ。1=test1, 2=test2, 3=test3, 4=test4
@@ -246,9 +249,18 @@ static void clk_stop(void) {
     gpio_set_dir(PIN_CLK, GPIO_IN);
 }
 
+//  USB CDC へ出す。
+static void acia_output_usb(uint8_t ch) {
+    if (!stdio_usb_connected()) {
+        return;
+    }
+    putchar_raw((int)ch);
+    stdio_flush();
+}
+
 // Python の data_bus_set_output と同じ順序。
 // uds/lds はマスク値そのもの (0 ならそのレーンがアサート)。
-static inline void data_bus_set_output(uint32_t uds, uint32_t lds, uint32_t data) {
+__force_inline inline void data_bus_set_output(uint32_t uds, uint32_t lds, uint32_t data) {
     uint32_t dm = 0;
     if (uds == 0) {
         dm = 0xFF00u;
@@ -262,22 +274,21 @@ static inline void data_bus_set_output(uint32_t uds, uint32_t lds, uint32_t data
     sio_hw->gpio_oe_clr = DATA_MASK & ~dm;
 }
 
-static inline void data_bus_set_input(void) {
+__force_inline static void data_bus_set_input(void) {
     sio_hw->gpio_oe_clr = DATA_MASK;
 }
 
-//  USB CDC へ出す。
-static void acia_output_usb(uint8_t ch) {
-    if (!stdio_usb_connected()) {
-        return;
-    }
-    putchar_raw((int)ch);
-    stdio_flush();
+// GPIO16-31 が A1-A16、GPIO32-38 が A17-A23。
+__force_inline static uint32_t bus_address(uint32_t high, uint32_t low) {
+    return (((high & 0x7Fu) << 17) | (low >> 15)) & 0x00FFFFFEu;
 }
 
-// GPIO16-31 が A1-A16、GPIO32-38 が A17-A23。
-static inline uint32_t bus_address(uint32_t high, uint32_t low) {
-    return (((high & 0x7Fu) << 17) | (low >> 15)) & 0x00FFFFFEu;
+__force_inline static uint32_t read_hi_gpio(void) {
+    return(sio_hw->gpio_hi_in);
+}
+
+__force_inline static uint32_t read_low_gpio(void) {
+    return(sio_hw->gpio_in);
 }
 
 // GPIO0-31 と GPIO32-47 を読む。__force_inline なので呼び出しには残らず、
@@ -291,8 +302,8 @@ __force_inline static void read_all_gpio(uint32_t *low, uint32_t *high) {
 // GPIO44 は上位バンク。原子 SET/CLR エイリアスへ単独ストアする。
 // 旧ヘルパーは gpio_out (GPIO0-31) を RMW しており DTACK を
 // 動かさない潜在バグだったため差し替え (2026-12-26 プラン §0)。
-static inline void dtack_low(void)  { sio_hw->gpio_hi_clr = DTACK_MASK; }  // assert (active low)
-static inline void dtack_high(void) { sio_hw->gpio_hi_set = DTACK_MASK; }  // deassert (high)
+__force_inline static void dtack_low(void)  { sio_hw->gpio_hi_clr = DTACK_MASK; }  // assert (active low)
+__force_inline static void dtack_high(void) { sio_hw->gpio_hi_set = DTACK_MASK; }  // deassert (high)
 
 
 // 通信専用のコア0,1で共有するUART通信のためのグローバル変数
@@ -311,45 +322,53 @@ void __time_critical_func(bus_emu(void)) {
     uart_rx_ready = false;
     exit_flag = false;
 
-    // アイドル H で開始。DS 両 H へ同期してから最初のサイクルを受ける。
+//    // アイドル H で開始。DS 両 H へ同期してから最初のサイクルを受ける。
+//    dtack_low();
     dtack_high();
     data_bus_set_input();
-    while ((sio_hw->gpio_hi_in & DS_MASK) != DS_MASK) {
-        tight_loop_contents();
-    }
+    while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
 
     while (!exit_flag) {
         // --- DS 立下り待ち (UDS/LDS どちらか L) ---
         uint32_t high;
         do {
-            high = sio_hw->gpio_hi_in;
+            high = read_hi_gpio();
         } while ((high & DS_MASK) == DS_MASK);
-        uint32_t low = sio_hw->gpio_in;
+        uint32_t low = read_low_gpio();
 
         uint32_t rw  = high & RW_MASK;
         uint32_t uds = high & UDS_MASK;
         uint32_t lds = high & LDS_MASK;
         uint32_t adrs = bus_address(high, low);
-        uint32_t data = low & DATA_MASK;
+        uint32_t data;
 
         // --- アドレス先行デコード: メモリ直行、ACIA は後段 ---
-        if (adrs != ACIA_BASE) {              // メモリ (熱経路)
+        if (__builtin_expect(adrs != ACIA_BASE, 1)) {              // メモリ (熱経路)
             uint32_t ad = adrs & MEMADRS_MASK;
             if (rw) {                          // READ
+                data = 0;
                 if (uds == 0) {
-                    data = (data & 0x00FFu) | ((uint32_t)memory[ad] << 8);
+                    data = ((uint32_t)memory[ad] << 8);
                 }
                 if (lds == 0) {
                     data = (data & 0xFF00u) | memory[ad + 1u];
                 }
                 data_bus_set_output(uds, lds, data);
+                dtack_low();
+                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // 解放:DS両H待ち → バス解放 (最短経路)
+                data_bus_set_input();
+                dtack_high();
             } else {                           // WRITE
+                data = low & DATA_MASK;
                 if (uds == 0) {
                     memory[ad] = (uint8_t)(data >> 8);
                 }
                 if (lds == 0) {
                     memory[ad + 1u] = (uint8_t)(data & 0xFFu);
                 }
+                dtack_low();
+                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // DS両H待ち
+                dtack_high();
             }
         } else {                               // ACIA $80E000
             if (rw) {                          // READ
@@ -364,23 +383,23 @@ void __time_critical_func(bus_emu(void)) {
                     data = (data & 0x00FFu) | r;
                 }
                 data_bus_set_output(uds, lds, data);
+                sleep_us(1000);
+                dtack_low();
+                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // 解放:DS両H待ち → バス解放
+                data_bus_set_input();
+                dtack_high();
             } else {                           // WRITE
+                data = low & DATA_MASK;
                 if (uds == 0 && uart_tx_ready) {
                     uart_tx_data = (uint8_t)(data >> 8);
                     uart_tx_ready = false;
                 }
+                sleep_us(1000);
+                dtack_low();
+                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // DS両H待ち
+                dtack_high();
             }
         }
-
-        // --- サービス完了後に DTACK アサート ---
-        dtack_low();
-
-        // --- 解放: DS 両 H 待ち → DTACK H → バス解放 (最短経路) ---
-        while ((sio_hw->gpio_hi_in & DS_MASK) != DS_MASK) {
-            tight_loop_contents();
-        }
-        dtack_high();
-        data_bus_set_input();
     }
 
     dtack_high();
