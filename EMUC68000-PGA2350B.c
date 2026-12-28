@@ -62,10 +62,11 @@
 
 #define DUMP_MAX    500
 #define MC68K_CLK   5000000u  // デフォルト (無入力時)
-#define MC68K_CLK_CUSTOM 5357142u  // キー0: 端数はここを書き換える (例 300MHz/56=5.357MHz)
+// #define MC68K_CLK_CUSTOM 5357142u  // キー0: 端数はここを書き換える (例 300MHz/56=5.357MHz)
+#define MC68K_CLK_CUSTOM 10000000u  // キー0: 端数はここを書き換える (例 300MHz/56=5.357MHz)
 #define CLK_BOOT_HZ 100000u
 
-#define RP2350_CLK 312000000u
+#define RP2350_CLK 300000000u
 
 // ACIA 経路の人工 wait (us)。0=なし。1000 で DTACK ウェイト吸収の判別実験。
 // #define ACIA_WAIT_US 1000
@@ -394,7 +395,6 @@ void __time_critical_func(bus_emu(void)) {
                     data = (data & 0xFF00u) | memory[ad + 1u];
                 }
                 data_bus_set_output(uds, lds, data);
-//                dtack_low();
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // 解放:DS両H待ち → バス解放 (最短経路)
                 data_bus_set_input();
                 dtack_high();
@@ -406,12 +406,10 @@ void __time_critical_func(bus_emu(void)) {
                 if (lds == 0) {
                     memory[ad + 1u] = (uint8_t)(data & 0xFFu);
                 }
-//                dtack_low();
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // DS両H待ち
                 dtack_high();
             }
         } else {                               // ACIA $80E000
-//            dtack_high();
             if (rw) {                          // READ
                 if (lds == 0) {                // ACIAC status
                     uint8_t r = uart_rx_ready ? 0x01 : 0x00;
@@ -430,7 +428,6 @@ void __time_critical_func(bus_emu(void)) {
                 dtack_low();
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // 解放:DS両H待ち → バス解放
                 data_bus_set_input();
-//                dtack_high();
             } else {                           // WRITE
                 data = low & DATA_MASK;
                 if (uds == 0 && uart_tx_ready) {
@@ -442,7 +439,6 @@ void __time_critical_func(bus_emu(void)) {
 #endif
                 dtack_low();
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // DS両H待ち
-//                dtack_high();
             }
             dtack_high();
         }
