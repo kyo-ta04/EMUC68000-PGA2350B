@@ -43,6 +43,7 @@
 #define DTACK_MASK (1u << (PIN_DTACK - 32u))
 #define CTRL_MASK (LDS_MASK | UDS_MASK | RW_MASK | AS_MASK)
 #define DS_MASK  (LDS_MASK | UDS_MASK)
+#define A23_MASK (1u << (38u - 32u))  // A23 = GPIO38
 
 #define DATA_MASK 0xFFFFu
 
@@ -355,7 +356,7 @@ static void select_clock(void) {
 }
 
 
-void __time_critical_func(bus_emu(void)) {
+void __attribute__((optimize("O3"))) __time_critical_func(bus_emu(void)) {
     uart_tx_data = 0;
     uart_rx_data = 0;
     uart_tx_ready = true;
@@ -375,6 +376,31 @@ void __time_critical_func(bus_emu(void)) {
             high = read_hi_gpio();
         } while ((high & DS_MASK) == DS_MASK);
         uint32_t low = read_low_gpio();
+
+        // --- ワード経路の直線化 (2026-12-28 プラン) ---
+        // 命令フェッチは常に両DS L / R/W H のワードリード。
+        // A23=1 (ACIA $80E000 含む) は下の汎用経路へ落とす。
+        uint32_t ctrl = high & (DS_MASK | RW_MASK | A23_MASK);
+        if (__builtin_expect(ctrl == RW_MASK, 1)) {        // ワードリード
+            uint32_t ad = bus_address(high, low) & MEMADRS_MASK;
+            dtack_low();
+            uint32_t data = __builtin_bswap16(*(uint16_t *)(memory + ad));
+            sio_hw->gpio_set = data;
+            sio_hw->gpio_clr = (~data) & DATA_MASK;
+            sio_hw->gpio_oe_set = DATA_MASK;
+            while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
+            sio_hw->gpio_oe_clr = DATA_MASK;
+            dtack_high();
+            continue;
+        }
+        if (__builtin_expect(ctrl == 0, 0)) {              // ワードライト
+            uint32_t ad = bus_address(high, low) & MEMADRS_MASK;
+            dtack_low();
+            *(uint16_t *)(memory + ad) = __builtin_bswap16((uint16_t)low);
+            while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
+            dtack_high();
+            continue;
+        }
 
         uint32_t rw  = high & RW_MASK;
         uint32_t uds = high & UDS_MASK;
@@ -565,7 +591,7 @@ int main(void) {
         sleep_ms(10);
     }
 
-    printf("EMUC68000-PGA2350B Rev0.0 bench-psram E1.6 dtack-hs + MS-BASIC R2.13 (base b0b65a0)\n");
+    printf("EMUC68000-PGA2350B Rev0.0 bench-psram E1.7 dtack-hs word-fast + MS-BASIC R2.13 (base b0b65a0)\n");
     printf("RP2350 CLK: %dMHz\n", RP2350_CLK / 1000000);
     printf("QMI M1_TIMING: %08X -> %08X (300 MHz rescale)\n", (unsigned)qmi_m1_before, (unsigned)qmi_m1_after);
     printf("ACIAD: %06X, ACIAC: %06X\n", ACIAD, ACIAC);
