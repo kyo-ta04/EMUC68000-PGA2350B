@@ -65,7 +65,10 @@
 #define MC68K_CLK_CUSTOM 5357142u  // キー0: 端数はここを書き換える (例 300MHz/56=5.357MHz)
 #define CLK_BOOT_HZ 100000u
 
+#define RP2350_CLK 312000000u
+
 // ACIA 経路の人工 wait (us)。0=なし。1000 で DTACK ウェイト吸収の判別実験。
+// #define ACIA_WAIT_US 1000
 #define ACIA_WAIT_US 0
 
 // 0 番地に載せるイメージ。1=test1, 2=test2, 3=test3, 4=test4, 5=EhBASIC, 6=MS-BASIC R2.13 rd-c
@@ -359,10 +362,10 @@ void __time_critical_func(bus_emu(void)) {
     exit_flag = false;
 
 //    // アイドル H で開始。DS 両 H へ同期してから最初のサイクルを受ける。
-//    dtack_low();
-    dtack_high();
-    data_bus_set_input();
-    while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
+    dtack_low();
+//    dtack_high();
+//    data_bus_set_input();
+//    while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
 
     while (!exit_flag) {
         // --- DS 立下り待ち (UDS/LDS どちらか L) ---
@@ -380,6 +383,7 @@ void __time_critical_func(bus_emu(void)) {
 
         // --- アドレス先行デコード: メモリ直行、ACIA は後段 ---
         if (__builtin_expect(adrs != ACIA_BASE, 1)) {              // メモリ (熱経路)
+            dtack_low();
             uint32_t ad = adrs & MEMADRS_MASK;
             if (rw) {                          // READ
                 data = 0;
@@ -390,7 +394,7 @@ void __time_critical_func(bus_emu(void)) {
                     data = (data & 0xFF00u) | memory[ad + 1u];
                 }
                 data_bus_set_output(uds, lds, data);
-                dtack_low();
+//                dtack_low();
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // 解放:DS両H待ち → バス解放 (最短経路)
                 data_bus_set_input();
                 dtack_high();
@@ -402,11 +406,12 @@ void __time_critical_func(bus_emu(void)) {
                 if (lds == 0) {
                     memory[ad + 1u] = (uint8_t)(data & 0xFFu);
                 }
-                dtack_low();
+//                dtack_low();
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // DS両H待ち
                 dtack_high();
             }
         } else {                               // ACIA $80E000
+//            dtack_high();
             if (rw) {                          // READ
                 if (lds == 0) {                // ACIAC status
                     uint8_t r = uart_rx_ready ? 0x01 : 0x00;
@@ -425,7 +430,7 @@ void __time_critical_func(bus_emu(void)) {
                 dtack_low();
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // 解放:DS両H待ち → バス解放
                 data_bus_set_input();
-                dtack_high();
+//                dtack_high();
             } else {                           // WRITE
                 data = low & DATA_MASK;
                 if (uds == 0 && uart_tx_ready) {
@@ -437,8 +442,9 @@ void __time_critical_func(bus_emu(void)) {
 #endif
                 dtack_low();
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // DS両H待ち
-                dtack_high();
+//                dtack_high();
             }
+            dtack_high();
         }
     }
 
@@ -515,7 +521,8 @@ int main(void) {
     vreg_set_voltage(VREG_VOLTAGE_1_30);
     sleep_ms(10);
     uint32_t qmi_m1_before = 0, qmi_m1_after = 0;
-    set_sys_clock_khz(300000, true);
+//    set_sys_clock_khz(300000, true);
+    set_sys_clock_khz(RP2350_CLK / 1000, true);
     // bench E1 transplant from current FW: hardware_psram auto-init
     // computed QMI M1_TIMING at the 150 MHz boot clock. Doubling
     // clk_sys means doubling each sys-clock-denominated field to
@@ -563,6 +570,7 @@ int main(void) {
     }
 
     printf("EMUC68000-PGA2350B Rev0.0 bench-psram E1.6 dtack-hs + MS-BASIC R2.13 (base b0b65a0)\n");
+    printf("RP2350 CLK: %dMHz\n", RP2350_CLK / 1000000);
     printf("QMI M1_TIMING: %08X -> %08X (300 MHz rescale)\n", (unsigned)qmi_m1_before, (unsigned)qmi_m1_after);
     printf("ACIAD: %06X, ACIAC: %06X\n", ACIAD, ACIAC);
     printf("MEMORY: %d Byte\n", MEMORY_SIZE);
