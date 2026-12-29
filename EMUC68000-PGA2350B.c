@@ -363,12 +363,7 @@ void __attribute__((optimize("O3"))) __time_critical_func(bus_emu(void)) {
     uart_tx_ready = true;
     uart_rx_ready = false;
     exit_flag = false;
-
-//    // アイドル H で開始。DS 両 H へ同期してから最初のサイクルを受ける。
     dtack_low();
-//    dtack_high();
-//    data_bus_set_input();
-//    while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
 
     while (!exit_flag) {
         // --- DS 立下り待ち (UDS/LDS どちらか L) ---
