@@ -46,6 +46,7 @@
 #define DTACK_MASK (1u << (PIN_DTACK - 32u))
 #define CTRL_MASK (LDS_MASK | UDS_MASK | RW_MASK | AS_MASK)
 #define DS_MASK  (LDS_MASK | UDS_MASK)
+#define A23_MASK (1u << (38u - 32u))  // A23 = GPIO38
 
 #define DATA_MASK 0xFFFFu
 
@@ -66,7 +67,7 @@
 #define DUMP_MAX    500
 // #define MC68K_CLK   1000000u  // Kyo bench setting: 1 MHz (Rev1.1 tree matches)
 // #define MC68K_CLK   5000000u  // 5 MHz: tape DATA reads miss on shell firmware
-#define MC68K_CLK   3000000u  // operating clock 3 MHz (Kyo decision 2026-12-08: 4 MHz catalog DATA reads garble under no-wait DTACK; DTACK plan shelved, see redesign-r28-dtack-plan-2026-12-08.md)
+#define MC68K_CLK   10000000u  // operating clock 10 MHz nominal (actual 10.065 MHz at sys 312 MHz /31; DTACK handshake, bench-proven 2026-12-28/29)
 #define CLK_BOOT_HZ 100000u
 
 // イメージ選択はシェルの E/M/R/V コマンド (R2.6b、純プロンプト制)。
@@ -320,9 +321,12 @@ __force_inline static void read_all_gpio(uint32_t *low, uint32_t *high) {
     *high = sio_hw->gpio_hi_in;
 }
 
-// DTACK direct SIO control (for speed in busemu)
-static inline void dtack_low(void)  { sio_hw->gpio_out = sio_hw->gpio_out & ~DTACK_MASK; }  // assert (active low)
-static inline void dtack_high(void) { sio_hw->gpio_out = sio_hw->gpio_out |  DTACK_MASK; }  // deassert (high)
+__force_inline static uint32_t read_low_gpio(void)  { return sio_hw->gpio_in; }
+__force_inline static uint32_t read_hi_gpio(void)   { return sio_hw->gpio_hi_in; }
+
+// DTACK (GPIO44) は hi バンク。atomic set/clr で駆動する。
+__force_inline static void dtack_low(void)  { sio_hw->gpio_hi_clr = DTACK_MASK; }  // assert
+__force_inline static void dtack_high(void) { sio_hw->gpio_hi_set = DTACK_MASK; }  // deassert
 
 
 // 通信専用のコア0,1で共有するUART通信のためのグローバル変数
@@ -584,246 +588,241 @@ static inline uint8_t tape_len_byte(uint32_t part) {  // part = 0,1,2
 
 
 
-void __time_critical_func(bus_emu(void)) {
-    uart_tx_data = 0;      // 送信データ初期化
-    uart_rx_data = 0;      // 受信データ初期化
-    uart_tx_ready = true;  // 送信準備完了
-    uart_rx_ready = false; // 受信バッファは空
-    exit_flag = false;     // 終了フラグ初期化
-
-    absolute_time_t start = get_absolute_time();
-    uint32_t prev = 0;
-
-    while (true) {
-        uint32_t low;
-        uint32_t high;
-        read_all_gpio(&low, &high);
-        uint32_t s = high & CTRL_MASK;
-
-        if (s != prev) {
-            uint32_t rw = high & RW_MASK;
-            uint32_t uds = high & UDS_MASK;
-            uint32_t lds = high & LDS_MASK;
-            if ((uds == 0) || (lds == 0)) {
-                uint32_t adrs = bus_address(high, low);
-                // uint16_t ad = (uint16_t)adrs; // 64KBメモリー領域は下位16bitでミラー
-                uint32_t ad = (adrs & MEMADRS_MASK); // 256KBメモリー領域は下位18bitでミラー
-                uint32_t data = low & DATA_MASK;
-                // 高速経路: bit23=0 はメモリー (I/O は $80E000 と
-                // $80E100 のみ)。通常アクセスの判定を 1 回に減らす
-                // (5 MHz 余裕確保の試行、2026-12-05)。
-                // I/O 窓内オフセット。ACIA 判定 (下) を即値比較
-                // 1回にするため、窓基準で差分を保持する
-                // (ACIA $E000 / TAPE $E100。Step2 比で ACIA 経路
-                // +1 命令だった定数ロードの回避)。
-                uint32_t io = adrs - 0x800000u;
-                if ((adrs & 0x800000u) == 0u) {
-                    goto bus_memory;
-                } else if ((io - (TAPE_BASE - 0x800000u)) <= 14u) {
-                    // TAPE+aux アクセス。符号なし差分比較1回で
-                    // $80E100-$80E10E を判定 (TAPE_BASE 未満は
-                    // 差分が巨大値になり外れる。ACIA $80E000 も
-                    // 同様に外れて次の判定へ進む)。
-                    uint32_t reg = io - (TAPE_BASE - 0x800000u);
-                    // 0,2,4,6,8,10,12,14 (ワード単位)
-                    if (rw) {           //  READ TAPE
-                        if (uds == 0) {
-                            uint8_t r = 0;  // SLOT/CMD は書き込み専用、読みは 0
-                            if (reg == 0u) {
-                                r = tape_read_data();
-                            } else if (reg == 4u) {
-                                r = tape_len_byte(0);
-                            } else if (reg == 6u) {
-                                r = tape_len_byte(2);
-                            } else if (reg == 8u) {
-                                r = name_stat;  // NAMESTAT
-                            } else if (reg == 10u) {
-                                r = (uint8_t)(name_sum >> 8);  // SUMHI
-                            } else if (reg == 12u) {
-                                r = aux_rvmctl_read();  // RVMCTL
-                            } else if (reg == 14u) {
-                                r = aux_taillen_read();  // TAILLEN
-                            }
-                            data = (data & 0x00FFu) | ((uint32_t)r << 8);
-                        }
-                        if (lds == 0) {
-                            uint8_t r = 0;
-                            if (reg == 0u) {
-                                r = tape_status();
-                            } else if (reg == 4u) {
-                                r = tape_len_byte(1);
-                            } else if (reg == 6u) {
-                                // NAMEDAT: 名前の次バイト
-                                if (name_from_slot) {
-                                    r = name_rp < tape_name_len[tape_slot]
-                                        ? (uint8_t)tape_name[tape_slot][name_rp++]
-                                        : 0;
-                                } else {
-                                    r = name_rp < name_len
-                                        ? (uint8_t)name_buf[name_rp++] : 0;
-                                }
-                            } else if (reg == 8u) {
-                                r = (uint8_t)(name_sum & 0xFFu);  // SUMLO
-                            } else if (reg == 12u) {
-                                r = aux_rvmstat_read();  // RVMSTAT
-                            } else if (reg == 14u) {
-                                r = aux_taildat_read();  // TAILDAT
-                            }
-                            data = (data & 0xFF00u) | r;
-                        }
-                        data_bus_set_output(uds, lds, data);
-                        low = (low & ~DATA_MASK) | data;
-                    } else {            //  WRITE TAPE
-                        if (uds == 0) {
-                            uint8_t v = (uint8_t)(data >> 8);
-                            // reg0 (DATA 書き) は毎バイトの熱経路
-                            // なので先頭の単独判定に置く。残りを
-                            // switch に分けることで、全体がジャンプ
-                            // テーブル化して reg0 が後段に回るのを
-                            // 防ぐ (Step3 初版で +3 命令だった分の回復)。
-                            if (reg == 0u) {
-                                tape_write_data(v);
-                            } else {
-                                switch (reg) {
-                                case 2u:
-                                    tape_select(v);
-                                    break;
-                                case 8u:
-                                    tape_name_command(v);  // NAMECMD
-                                    break;
-                                case 14u:
-                                    aux_tail_reset();  // TAILLEN 書き = カーソルリセット
-                                    break;
-                                default:
-                                    break;
-                                }
-                            }
-                            // STATUS/LEN/RVMCTL は読み取り専用。書き込みは無視
-                        }
-                        if (lds == 0) {
-                            uint8_t v = (uint8_t)(data & 0xFFu);
-                            if (reg == 2u) {
-                                tape_command(v);
-                            } else if (reg == 6u) {
-                                // NAMEDAT: 名前へ追加 (大文字化込み)。
-                                // 目録帯では直接登録を塞ぐ (CMD6 ガードの
-                                // 迂回防止: PSRAM で開始した登録がスロット
-                                // 切替で目録名へ漏れない)。
-                                if (v >= 'a' && v <= 'z') {
-                                    v = (uint8_t)(v - 'a' + 'A');
-                                }
-                                if (name_direct && !tape_is_flash()) {
-                                    uint32_t n = tape_name_len[tape_slot];
-                                    if (n < NAME_MAX) {
-                                        tape_name[tape_slot][n] = (char)v;
-                                        tape_name[tape_slot][n + 1] = '\0';
-                                        tape_name_len[tape_slot] = n + 1;
-                                    }
-                                } else if (name_len < NAME_MAX) {
-                                    name_buf[name_len++] = (char)v;
-                                    name_buf[name_len] = '\0';
-                                }
-                            } else if (reg == 10u) {
-                                // SYSCTL: $01 = シェルへ退出 (SYSTEM)
-                                if (v == 1u) {
-                                    exit_flag = true;
-                                }
-                            } else if (reg == 12u) {
-                                // RVMSTAT: 0/1/2 = STAT 設定＋退出、他無視
-                                if (aux_rvmstat_write(v)) {
-                                    exit_flag = true;
-                                }
-                            }
-                            // TAILDAT 書き込みは無視 (予約)
-                        }
-                    }
-                } else if (io != (ACIA_BASE - 0x800000u)) {
-                    // ACIA 判定は窓内オフセット $E000 との即値
-                    // 比較1回 (定数ロードなし)。
-                bus_memory:
-                    if (rw) {           //  READ メモリー
-                        if (uds == 0) {
-                            data = (data & 0x00FFu) | ((uint32_t)memory[ad] << 8);
-                        }
-                        if (lds == 0) {
-                            data = (data & 0xFF00u) | memory[ad + 1u];
-                        }
-                        data_bus_set_output(uds, lds, data);
-                        low = (low & ~DATA_MASK) | data;
-                    } else {            //  WRITE メモリー
-                        if (uds == 0) {
-                            memory[ad] = (uint8_t)(data >> 8);
-                        }
-                        if (lds == 0) {
-                            memory[ad + 1u] = (uint8_t)(data & 0xFFu);
-                        }
-                    }
-                } else {    // I/O アクセス
-                    if (rw) { // READ ACIA
-                        // LDS: ACIAC ($E001) status TDRE RDRF. UDS: ACIAD ($E000)
-                        if (lds == 0) { // ACIC $E001
-                            uint8_t r = uart_rx_ready ? 0x01 : 0x00;  // RDRF
-                            r |= uart_tx_ready ? 0x02 : 0x00;         // TDRE
-                            data = (data & 0xFF00u) | r;
-                        }
-                        if (uds == 0) { // UDS: ACIAD ($E000) RX data
-                            uint32_t r = uart_rx_ready ? ((uint32_t)uart_rx_data << 8) : 0;
-                            uart_rx_ready = false;  // consume the char
-                            data = (data & 0x00FFu) | r;
-                        }
-                        data_bus_set_output(uds, lds, data);
-                        low = (low & ~DATA_MASK) | data;
-                    } else { // WRITE ACIA
-                        if (uds == 0) {
-                        // acia_output_usb(data);
-                            if (uart_tx_ready) {       // 送信可能な場合のみ送信データを格納
-                                uart_tx_data = (data >> 8);
-                                uart_tx_ready = false; // mark as busy
-                            }
-                        }
-                    }
+// --- slot/tape アクセス ($80E100-$80E10E) ---
+// bus_emu から分離。読みは組み立てた data を返し、書きは副作用のみ。
+// DTACK は呼び出し側がサービス後にアサートする (ウェイト吸収)。
+static uint32_t __time_critical_func(tape_access(uint32_t reg, uint32_t rw,
+                                                  uint32_t uds, uint32_t lds,
+                                                  uint32_t data)) {
+    if (rw) {           //  READ TAPE
+        if (uds == 0) {
+            uint8_t r = 0;  // SLOT/CMD は書き込み専用、読みは 0
+            if (reg == 0u) {
+                r = tape_read_data();
+            } else if (reg == 4u) {
+                r = tape_len_byte(0);
+            } else if (reg == 6u) {
+                r = tape_len_byte(2);
+            } else if (reg == 8u) {
+                r = name_stat;  // NAMESTAT
+            } else if (reg == 10u) {
+                r = (uint8_t)(name_sum >> 8);  // SUMHI
+            } else if (reg == 12u) {
+                r = aux_rvmctl_read();  // RVMCTL
+            } else if (reg == 14u) {
+                r = aux_taillen_read();  // TAILLEN
+            }
+            data = (data & 0x00FFu) | ((uint32_t)r << 8);
+        }
+        if (lds == 0) {
+            uint8_t r = 0;
+            if (reg == 0u) {
+                r = tape_status();
+            } else if (reg == 4u) {
+                r = tape_len_byte(1);
+            } else if (reg == 6u) {
+                // NAMEDAT: 名前の次バイト
+                if (name_from_slot) {
+                    r = name_rp < tape_name_len[tape_slot]
+                        ? (uint8_t)tape_name[tape_slot][name_rp++]
+                        : 0;
+                } else {
+                    r = name_rp < name_len
+                        ? (uint8_t)name_buf[name_rp++] : 0;
                 }
-                if (false) {
-                    if (di < DUMP_MAX) {
-                        dump_high[di] = high;
-                        dump_low[di] = low;
-                        di++;
-                    }
-                }
+            } else if (reg == 8u) {
+                r = (uint8_t)(name_sum & 0xFFu);  // SUMLO
+            } else if (reg == 12u) {
+                r = aux_rvmstat_read();  // RVMSTAT
+            } else if (reg == 14u) {
+                r = aux_taildat_read();  // TAILDAT
+            }
+            data = (data & 0xFF00u) | r;
+        }
+    
+        low = (low & ~DATA_MASK) | data;
+    } else {            //  WRITE TAPE
+        if (uds == 0) {
+            uint8_t v = (uint8_t)(data >> 8);
+            // reg0 (DATA 書き) は毎バイトの熱経路
+            // なので先頭の単独判定に置く。残りを
+            // switch に分けることで、全体がジャンプ
+            // テーブル化して reg0 が後段に回るのを
+            // 防ぐ (Step3 初版で +3 命令だった分の回復)。
+            if (reg == 0u) {
+                tape_write_data(v);
             } else {
-                data_bus_set_input();
-            }
-            prev = s;
-        }
-        if (exit_flag) {
-            break;  // exit on Ctrl-\ from UART
-        }
-        if (false) {
-            if (absolute_time_diff_us(start, get_absolute_time()) > 5000 * 1000) {
-                gpio_put(PIN_RESET, 0);
-                break;
-            }
-        }
-/*
-        if (!uart_tx_ready) {
-            acia_output_usb(uart_tx_data);
-            uart_tx_ready = true; // 送信完了（readyに戻す）
-        }
-        if (!uart_rx_ready) {
-            int ch = getchar_timeout_us(0);
-            if (ch >= 0) {
-                if (ch == 0x1C) { // Ctrl-\で終了
+                switch (reg) {
+                case 2u:
+                    tape_select(v);
+                    break;
+                case 8u:
+                    tape_name_command(v);  // NAMECMD
+                    break;
+                case 14u:
+                    aux_tail_reset();  // TAILLEN 書き = カーソルリセット
+                    break;
+                default:
                     break;
                 }
-                uart_rx_data = (uint8_t)ch;
-                uart_rx_ready = true;
             }
+            // STATUS/LEN/RVMCTL は読み取り専用。書き込みは無視
         }
-*/
-        tight_loop_contents();
+        if (lds == 0) {
+            uint8_t v = (uint8_t)(data & 0xFFu);
+            if (reg == 2u) {
+                tape_command(v);
+            } else if (reg == 6u) {
+                // NAMEDAT: 名前へ追加 (大文字化込み)。
+                // 目録帯では直接登録を塞ぐ (CMD6 ガードの
+                // 迂回防止: PSRAM で開始した登録がスロット
+                // 切替で目録名へ漏れない)。
+                if (v >= 'a' && v <= 'z') {
+                    v = (uint8_t)(v - 'a' + 'A');
+                }
+                if (name_direct && !tape_is_flash()) {
+                    uint32_t n = tape_name_len[tape_slot];
+                    if (n < NAME_MAX) {
+                        tape_name[tape_slot][n] = (char)v;
+                        tape_name[tape_slot][n + 1] = '\0';
+                        tape_name_len[tape_slot] = n + 1;
+                    }
+                } else if (name_len < NAME_MAX) {
+                    name_buf[name_len++] = (char)v;
+                    name_buf[name_len] = '\0';
+                }
+            } else if (reg == 10u) {
+                // SYSCTL: $01 = シェルへ退出 (SYSTEM)
+                if (v == 1u) {
+                    exit_flag = true;
+                }
+            } else if (reg == 12u) {
+                // RVMSTAT: 0/1/2 = STAT 設定＋退出、他無視
+                if (aux_rvmstat_write(v)) {
+                    exit_flag = true;
+                }
+            }
+            // TAILDAT 書き込みは無視 (予約)
+        }
     }
+                    } else if (io != (ACIA_BASE - 0x800000u)) {
+    return data;
 }
 
+void __attribute__((optimize("O3"))) __time_critical_func(bus_emu(void)) {
+    uart_tx_data = 0;
+    uart_rx_data = 0;
+    uart_tx_ready = true;
+    uart_rx_ready = false;
+    exit_flag = false;
+    dtack_low();
+
+    while (!exit_flag) {
+        // --- DS 立下り待ち (UDS/LDS どちらか L) ---
+        uint32_t high;
+        do {
+            high = read_hi_gpio();
+        } while ((high & DS_MASK) == DS_MASK);
+        uint32_t low = read_low_gpio();
+
+        // --- ワード経路の直線化 ---
+        // 命令フェッチは常に両DS L / R/W H のワードリード。
+        // A23=1 (ACIA $80E000 / TAPE $80E100 含む) は汎用経路へ落とす。
+        uint32_t ctrl = high & (DS_MASK | RW_MASK | A23_MASK);
+        uint32_t adrs = bus_address(high, low);
+        uint32_t ad = adrs & MEMADRS_MASK;
+        if (__builtin_expect(ctrl == RW_MASK, 1)) {        // ワードリード
+            dtack_low();
+            uint32_t data = __builtin_bswap16(*(uint16_t *)(memory + ad));
+            sio_hw->gpio_set = data;
+            sio_hw->gpio_clr = (~data) & DATA_MASK;
+            sio_hw->gpio_oe_set = DATA_MASK;
+            while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
+            sio_hw->gpio_oe_clr = DATA_MASK;
+            dtack_high();
+            continue;
+        }
+        if (__builtin_expect(ctrl == 0, 0)) {              // ワードライト
+            dtack_low();
+            *(uint16_t *)(memory + ad) = __builtin_bswap16((uint16_t)low);
+            while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
+            dtack_high();
+            continue;
+        }
+
+        uint32_t rw  = high & RW_MASK;
+        uint32_t uds = high & UDS_MASK;
+        uint32_t lds = high & LDS_MASK;
+        uint32_t data = 0;
+
+        // --- アドレス先行デコード: メモリ直行、I/O は後段 ---
+        if (__builtin_expect(adrs != ACIA_BASE &&
+                             (adrs - TAPE_BASE) > 14u, 1)) {   // メモリ
+            if (rw) {                          // READ
+                dtack_low();
+                data = __builtin_bswap16(*(uint16_t *)(memory + ad));
+                data_bus_set_output(uds, lds, data);
+                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
+                data_bus_set_input();
+                dtack_high();
+                continue;
+            } else {                           // WRITE
+                dtack_low();
+                data = low & DATA_MASK;
+                if (uds == 0) {
+                    memory[ad] = (uint8_t)(data >> 8);
+                }
+                if (lds == 0) {
+                    memory[ad + 1u] = (uint8_t)(data & 0xFFu);
+                }
+                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
+                dtack_high();
+                continue;
+            }
+        } else if (adrs == ACIA_BASE) {        // ACIA $80E000
+            if (rw) {                          // READ
+                if (lds == 0) {                // ACIAC status
+                    uint8_t r = uart_rx_ready ? 0x01 : 0x00;
+                    r |= uart_tx_ready ? 0x02 : 0x00;
+                    data = (data & 0xFF00u) | r;
+                }
+                if (uds == 0) {                // ACIAD RX data
+                    uint32_t r = uart_rx_ready ? ((uint32_t)uart_rx_data << 8) : 0;
+                    uart_rx_ready = false;     // consume
+                    data = (data & 0x00FFu) | r;
+                }
+                data_bus_set_output(uds, lds, data);
+                dtack_low();
+                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
+                data_bus_set_input();
+            } else {                           // WRITE
+                data = low & DATA_MASK;
+                if (uds == 0 && uart_tx_ready) {
+                    uart_tx_data = (uint8_t)(data >> 8);
+                    uart_tx_ready = false;
+                }
+                dtack_low();
+                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
+            }
+            dtack_high();
+        } else {                               // slot/tape $80E100-$80E10E
+            data = tape_access(adrs - TAPE_BASE, rw, uds, lds,
+                               low & DATA_MASK);
+            if (rw) {
+                data_bus_set_output(uds, lds, data);
+            }
+            dtack_low();
+            while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
+            if (rw) {
+                data_bus_set_input();
+            }
+            dtack_high();
+        }
+    }
+
+    dtack_high();
+    data_bus_set_input();
+}
 
 static void reset_off(void);
 
@@ -3521,7 +3520,7 @@ int main(void) {
     vreg_set_voltage(VREG_VOLTAGE_1_30);
     sleep_ms(10);
     uint32_t qmi_m1_before = 0, qmi_m1_after = 0;
-    set_sys_clock_khz(300000, true);  // (b) QMI 300 MHz trial: raise, then rescale M1 below
+    set_sys_clock_khz(312000, true);  // sys 312 MHz (300/320 unstable at 68K 10 MHz, 312 bench-proven); QMI M1 rescale below
     // hardware_psram auto-init computed QMI M1_TIMING at the 150 MHz
     // boot clock. Every field rescaled here is denominated in
     // sys-clock units, so doubling clk_sys means doubling each field
@@ -3581,7 +3580,7 @@ int main(void) {
  //   printf("MC68K CLK: %.3fkHz\n", MC68K_CLK / 1000000.0);
 
 //    printf("Start..\n");
-    printf("QMI M1_TIMING: %08X -> %08X (300 MHz rescale)\n",
+    printf("QMI M1_TIMING: %08X -> %08X (312 MHz rescale)\n",
            (unsigned)qmi_m1_before, (unsigned)qmi_m1_after);
     images_init();
     print_image_list();
