@@ -67,7 +67,8 @@
 #define MC68K_CLK_CUSTOM 10000000u  // キー0: 端数はここを書き換える (例 300MHz/56=5.357MHz)
 #define CLK_BOOT_HZ 100000u
 
-#define RP2350_CLK 300000000u
+// #define RP2350_CLK 312000000u
+#define RP2350_CLK 312000000u
 
 // ACIA 経路の人工 wait (us)。0=なし。1000 で DTACK ウェイト吸収の判別実験。
 // #define ACIA_WAIT_US 1000
@@ -409,22 +410,18 @@ void __attribute__((optimize("O3"))) __time_critical_func(bus_emu(void)) {
         uint32_t data;
 
         // --- アドレス先行デコード: メモリ直行、ACIA は後段 ---
-        if (__builtin_expect(adrs != ACIA_BASE, 1)) {              // メモリ (熱経路)
-            dtack_low();
+        if (__builtin_expect(adrs != ACIA_BASE, 1)) {              // メモリ (熱経路) 
             uint32_t ad = adrs & MEMADRS_MASK;
             if (rw) {                          // READ
-                data = 0;
-                if (uds == 0) {
-                    data = ((uint32_t)memory[ad] << 8);
-                }
-                if (lds == 0) {
-                    data = (data & 0xFF00u) | memory[ad + 1u];
-                }
+                dtack_low();
+                data = __builtin_bswap16(*(uint16_t *)(memory + ad));
                 data_bus_set_output(uds, lds, data);
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // 解放:DS両H待ち → バス解放 (最短経路)
                 data_bus_set_input();
                 dtack_high();
+                continue;
             } else {                           // WRITE
+                dtack_low();
                 data = low & DATA_MASK;
                 if (uds == 0) {
                     memory[ad] = (uint8_t)(data >> 8);
@@ -434,6 +431,7 @@ void __attribute__((optimize("O3"))) __time_critical_func(bus_emu(void)) {
                 }
                 while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // DS両H待ち
                 dtack_high();
+                continue;
             }
         } else {                               // ACIA $80E000
             if (rw) {                          // READ
