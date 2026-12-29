@@ -407,16 +407,16 @@ void __attribute__((optimize("O3"))) __time_critical_func(bus_emu(void)) {
         uint32_t uds = high & UDS_MASK;
         uint32_t lds = high & LDS_MASK;
         uint32_t adrs = bus_address(high, low);
-        uint32_t data;
+        uint32_t data = 0;
 
         // --- アドレス先行デコード: メモリ直行、ACIA は後段 ---
-        if (__builtin_expect(adrs != ACIA_BASE, 1)) {              // メモリ (熱経路) 
+        if (__builtin_expect(adrs != ACIA_BASE, 1)) {              // メモリ (熱経路)
             uint32_t ad = adrs & MEMADRS_MASK;
             if (rw) {                          // READ
                 dtack_low();
                 data = __builtin_bswap16(*(uint16_t *)(memory + ad));
                 data_bus_set_output(uds, lds, data);
-                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // 解放:DS両H待ち → バス解放 (最短経路)
+                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // DS両H待ち → バス解放
                 data_bus_set_input();
                 dtack_high();
                 continue;
@@ -450,7 +450,7 @@ void __attribute__((optimize("O3"))) __time_critical_func(bus_emu(void)) {
                 sleep_us(ACIA_WAIT_US);
 #endif
                 dtack_low();
-                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // 解放:DS両H待ち → バス解放
+                while ((read_hi_gpio() & DS_MASK) != DS_MASK) { } // DS両H待ち → バス解放
                 data_bus_set_input();
             } else {                           // WRITE
                 data = low & DATA_MASK;
