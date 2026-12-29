@@ -382,8 +382,9 @@ void __attribute__((optimize("O3"))) __time_critical_func(bus_emu(void)) {
         // 命令フェッチは常に両DS L / R/W H のワードリード。
         // A23=1 (ACIA $80E000 含む) は下の汎用経路へ落とす。
         uint32_t ctrl = high & (DS_MASK | RW_MASK | A23_MASK);
+        uint32_t adrs = bus_address(high, low);
+        uint32_t ad = adrs & MEMADRS_MASK;
         if (__builtin_expect(ctrl == RW_MASK, 1)) {        // ワードリード
-            uint32_t ad = bus_address(high, low) & MEMADRS_MASK;
             dtack_low();
             uint32_t data = __builtin_bswap16(*(uint16_t *)(memory + ad));
             sio_hw->gpio_set = data;
@@ -395,7 +396,6 @@ void __attribute__((optimize("O3"))) __time_critical_func(bus_emu(void)) {
             continue;
         }
         if (__builtin_expect(ctrl == 0, 0)) {              // ワードライト
-            uint32_t ad = bus_address(high, low) & MEMADRS_MASK;
             dtack_low();
             *(uint16_t *)(memory + ad) = __builtin_bswap16((uint16_t)low);
             while ((read_hi_gpio() & DS_MASK) != DS_MASK) { }
@@ -406,12 +406,10 @@ void __attribute__((optimize("O3"))) __time_critical_func(bus_emu(void)) {
         uint32_t rw  = high & RW_MASK;
         uint32_t uds = high & UDS_MASK;
         uint32_t lds = high & LDS_MASK;
-        uint32_t adrs = bus_address(high, low);
         uint32_t data = 0;
 
         // --- アドレス先行デコード: メモリ直行、ACIA は後段 ---
         if (__builtin_expect(adrs != ACIA_BASE, 1)) {              // メモリ (熱経路)
-            uint32_t ad = adrs & MEMADRS_MASK;
             if (rw) {                          // READ
                 dtack_low();
                 data = __builtin_bswap16(*(uint16_t *)(memory + ad));
