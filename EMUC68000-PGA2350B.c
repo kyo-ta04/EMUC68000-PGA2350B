@@ -639,8 +639,6 @@ static uint32_t __time_critical_func(tape_access(uint32_t reg, uint32_t rw,
             }
             data = (data & 0xFF00u) | r;
         }
-    
-        low = (low & ~DATA_MASK) | data;
     } else {            //  WRITE TAPE
         if (uds == 0) {
             uint8_t v = (uint8_t)(data >> 8);
@@ -705,7 +703,6 @@ static uint32_t __time_critical_func(tape_access(uint32_t reg, uint32_t rw,
             // TAILDAT 書き込みは無視 (予約)
         }
     }
-                    } else if (io != (ACIA_BASE - 0x800000u)) {
     return data;
 }
 
