@@ -67,7 +67,9 @@
 #define DUMP_MAX    500
 // #define MC68K_CLK   1000000u  // Kyo bench setting: 1 MHz (Rev1.1 tree matches)
 // #define MC68K_CLK   5000000u  // 5 MHz: tape DATA reads miss on shell firmware
-#define MC68K_CLK   10000000u  // operating clock 10 MHz nominal (actual 10.065 MHz at sys 312 MHz /31; DTACK handshake, bench-proven 2026-12-28/29)
+#define MC68K_CLK   13000000u  // operating clock 10 MHz nominal (actual 10.065 MHz at sys 312 MHz /31; DTACK handshake, bench-proven 2026-12-28/29)
+// #define MC68K_CLK   10000000u  // operating clock 10 MHz nominal (actual 10.065 MHz at sys 312 MHz /31; DTACK handshake, bench-proven 2026-12-28/29)
+// #define MC68K_CLK   3000000u  // operating clock 10 MHz nominal (actual 10.065 MHz at sys 312 MHz /31; DTACK handshake, bench-proven 2026-12-28/29)
 #define CLK_BOOT_HZ 100000u
 
 // イメージ選択はシェルの E/M/R/V コマンド (R2.6b、純プロンプト制)。
